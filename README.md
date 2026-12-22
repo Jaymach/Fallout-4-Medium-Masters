@@ -37,7 +37,7 @@ and apply the script. It:
 5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF
 6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
    because FO4Edit doesn't display that flag
-7. logs every change to `Edit Scripts\MediumMasters.log` (replaced on each run)
+7. logs every renumbered record to `Edit Scripts\MediumMasters.log` (replaced on each run)
 
 Save the plugin and the plugins whose references changed. Check the log for NPCs (FaceGen files are named by FormID),
 cells (precombined meshes are named by cell FormID), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
@@ -96,7 +96,7 @@ a mismatch there skips only that fix and is logged.
   event registrations (remote events, key, control, camera and furniture events) resolve through the same interface
   table (`PapyrusEvents.h` in F4SE 0.6.23). IDs of a plugin that was full or light in the save and is medium now are
   mapped too: F4SE itself would give them a light plugin's ID. After each load the log reports how many medium form IDs
-  F4SE resolved and how many it dropped because their plugin is no longer loaded.
+  F4SE resolved and how many it dropped, because their plugin is no longer loaded or has no room for them in its new type.
 - **Accidental flags**: a plugin with the 0x400 flag whose header says it has used object IDs above FFFF (Next
   Object ID above 010000) loads as a full plugin, with a warning in the log. A stray flag can't make its records
   collide. The FO4Edit script sets Next Object ID when it converts a plugin.
@@ -105,10 +105,11 @@ a mismatch there skips only that fix and is logged.
 - **Saves**: on every save a `<save>.fos.mm` text file lists the medium plugins in index order. On load, a medium form
   ID maps to its plugin by name, so adding, removing or reordering medium plugins mid-playthrough is handled.
   A medium plugin that was removed drops its forms, as any removed plugin does. The file is written in full before it
-  replaces the old one, and an incomplete one is not used; both cases, and a missing file, are logged. Lists written by
-  beta 1 are still read.
-- **Plugins that changed type since the save** (full, light or medium): form IDs map to the same object ID in the
-  plugin's new range. That is the right record as long as the plugin's records kept their object IDs.
+  replaces the old one, and an incomplete one is not used. The log says when a list can't be written or is incomplete,
+  or when it is missing while a medium plugin is loaded. Lists written by beta 1 are still read.
+- **Plugins that became medium, or stopped being medium, since the save**: form IDs map to the same object ID in the
+  plugin's new range. That is the right record as long as the plugin's records kept their object IDs. An ID that doesn't
+  fit the new type is dropped, because cutting it would give another record: above FFFF for medium, above FFF for light.
 
 ## Limits and untested areas
 
@@ -208,14 +209,18 @@ harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [pl
 
 `plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, and `geomclash`, `visclash` and
 `landclash` simulate another plugin having patched the FaceGen mesh site, a previs map site or the terrain callback site
-first. The output folder receives
-the log and dumps of the patched game code: keep them private, as they contain game code.
+first. The output folder receives the log and dumps of the patched game code: keep them private, as they contain game
+code.
 
 ## Known issues
 
 - **A save without its `.fos.mm` file** (copied, renamed by a save manager, not synced) falls back to the save's own
-  plugin order. That is wrong if a medium plugin was added, removed or unflagged since. The log says when it happens.
+  plugin order. That is wrong if a medium plugin was added, removed or converted since. The log says when it happens, if a
+  medium plugin is loaded.
 - **A medium plugin that is light now** drops saved forms with object IDs above FFF: a light plugin has no room for them.
 - **Light and full plugins that became the other** (no medium involved) convert as they do without MediumMasters.
+- **IDs below 0800** can't be given out by the FO4Edit script while the plugin's header version is below 1.0: FO4Edit
+  treats them as the base game's. That leaves 63,488 new records. The script sets version 1.0, so all 65,535 are
+  available the next time the plugin is opened, if it has a master.
 - **The FO4Edit script** only recognises an earlier conversion by the IOVRs it finds. If an INFO was renumbered by
   another tool that didn't set one, its voice file has to be renamed by hand.

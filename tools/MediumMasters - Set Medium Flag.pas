@@ -21,9 +21,10 @@
        armor, books, placed refs, quests, NPCs, perks, globals...), 1 = object mods and static collections, 2 = loose
        mods, effects, lists, outfits, 3 = the rest (keywords, sounds, recipes, statics, naming rules, material swaps,
        messages...). Rank-3 records that are already in range compete here too;
-    C. records that lost their slot take the lowest free ID from $800 up (then from MinID up).
+    C. records that lost their slot take the lowest free ID from $800 up (then from 0001 up, if the plugin has a
+       master and header version 1.0: xEdit takes lower IDs for the base game's otherwise).
   Nothing changes until the plan is complete. Records moving to a free ID go first, so every slot is empty when its new
-  owner arrives. Every change is written to Edit Scripts\MediumMasters.log (replaced on each run): a header line with
+  owner arrives. Every renumbering is written to Edit Scripts\MediumMasters.log (replaced on each run): a header line with
   the date, plugin and counts, then one line per change.
 
   Dialogue: voice files are named after the INFO's FormID, so a renumbered INFO would play silent. With
@@ -32,7 +33,8 @@
   then keep their names whatever the new IDs are. An INFO that already has an IOVR keeps it: it names the voice files
   in use, from the plugin's author or from an earlier run of this script.
 
-  Then the plugin is read again: if any record of its own is still outside 0001-FFFF, it is not flagged.
+  Then the plugin is read again: if any record of its own is still outside 0001-FFFF, or one is missing, it is not
+  flagged.
 
   Last: the header version is set to 1.0, Next Object ID to one above the highest object ID in use (MediumMasters
   loads a medium-flagged plugin as a full one when that value is above 010000, so a plugin flagged by accident can't
@@ -234,6 +236,8 @@ begin
 		end;
 		// A plugin with no masters can't use IDs below $800 in xEdit
 		if MasterCount(Plugin) = 0 then MinID := $800;
+		// Nor can one whose header version is below 1.0: xEdit reads such an ID as one of the base game's
+		if Copy(HeaderVersionText(Plugin), 1, 1) = '0' then MinID := $800;
 	end else if not Equals(pFile, Plugin) then begin
 		if not SkipPlugins then
 			AddMessage('Warning: Only one plugin at a time. Only ' + PluginName + ' is processed');
@@ -307,8 +311,8 @@ begin
 	// Records that were not selected would keep IDs above FFFF, or hold an ID this script gives to another record
 	nOwn := CountOwnRecords;
 	if All.Count <> nOwn then begin
-		AddMessage('Error: ' + PluginName + ' has ' + IntToStr(nOwn) + ' records of its own but only ' + IntToStr(All.Count) +
-			' were selected, nothing changed. Remove any filter, select the plugin itself and run this again.');
+		AddMessage('Error: ' + PluginName + ' has ' + IntToStr(nOwn) + ' records of its own but the selection has ' +
+			IntToStr(All.Count) + ', nothing changed. Remove any filter, select the plugin itself and run this again.');
 		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
 		Exit;
 	end;
@@ -343,7 +347,8 @@ begin
 		else begin
 			while (cursorLow < $800) and IsReserved(cursorLow) do Inc(cursorLow);
 			if cursorLow >= $800 then begin
-				AddMessage('Error: no free FormIDs left, the plugin has too many records for a medium master (65,535)');
+				AddMessage('Error: no free FormIDs left, the plugin has too many records for a medium master (65,535,' +
+					' or 63,488 if it has no master or its header version is below 1.0)');
 				IsBroken := True; Inc(nErr); Break;
 			end;
 			slot := cursorLow; Inc(cursorLow);
@@ -374,13 +379,22 @@ begin
 			AddMessage('Error: ' + IntToStr(nBad) + ' records still have object IDs outside 0001-FFFF');
 			IsBroken := True; nErr := nErr + nBad;
 		end;
+		if CountOwnRecords <> nOwn then begin
+			AddMessage('Error: the plugin had ' + IntToStr(nOwn) + ' records of its own and now has ' + IntToStr(CountOwnRecords));
+			IsBroken := True; Inc(nErr);
+		end;
 	end;
 
 	Map.Insert(0, '; ' + DateTimeToStr(Now) + '  ' + PluginName + ': ' + IntToStr(nKept) + ' kept their lower 4 digits, ' +
 		IntToStr(nSame) + ' already in range, ' + IntToStr(nMoved) + ' moved, ' + IntToStr(nIOVR) + ' filename overrides set, ' +
 		IntToStr(nOwnIOVR) + ' left as they were, ' +
 		IntToStr(nErr) + ' errors');
-	Map.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
+	try
+		Map.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
+	except
+		AddMessage('Warning: could not write Edit Scripts\' + LogName + ', the changes follow here instead:');
+		AddMessage(Map.Text);
+	end;
 	AddMessage('Info: ' + IntToStr(nKept) + ' kept their lower 4 digits, ' + IntToStr(nSame) + ' already in range, ' +
 		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nOwnIOVR) +
 		' left as they were, ' + IntToStr(nErr) +
@@ -393,7 +407,7 @@ begin
 			' medium masters sit in the same light-plugin list, so test those cells in game.');
 
 	if IsBroken then
-		AddMessage('Error: not everything was converted, so the plugin is not flagged medium. Close xEdit without saving.')
+		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')
 	else begin
 		// header version 1.0
 		el := HeaderVersionElement(Plugin);
