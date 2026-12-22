@@ -178,6 +178,8 @@ vanilla buildings don't flicker.
   Pascal against stub declarations of the xEdit script API (it does not run it).
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program.
+- `release/MediumMasters-1.0.0-beta.1.zip`: the built plugin, ready to install with Vortex. It hasn't been tested in
+  game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 
