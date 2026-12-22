@@ -15,7 +15,9 @@
 //   - the 9 places that mask a form ID down to the file's own object ID use 0xFFFF for medium files
 //   - the 7 places that go from a form ID back to its file understand FD (4 whole functions, 3 inlined copies)
 //   - saves: a small companion file (<save>.fos.mm) records the medium files in index order, so a save's FD IDs
-//     map by plugin name when the medium load order changes
+//     map by plugin name when the medium load order changes. IDs of plugins that were full or light in the save and
+//     are medium now (or the other way round) keep their object ID in the plugin's new range
+//   - F4SE's ResolveFormId and ResolveHandle, for co-save data, map the same way
 // Every patch site is compared byte for byte with the 1.10.163 executable first. If any of the 22 core sites differs,
 // nothing is patched; the FaceGeom name site and the deferred groups are checked on their own and skip only themselves.
 //
@@ -27,6 +29,8 @@
 //   - a medium plugin's .cdx gets FD | medium index, and its keys the medium index in bits 48-55
 //   - the previs object map (UpdateIDto3DMap) never gets medium form IDs: the engine keys precombined meshes there as
 //     FD000000 | grid | index, so medium IDs would collide with them
+//   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
+//     worldspace with previs would never draw it
 // Everything that isn't a medium (FD) form ID goes to the original code, or to ESLTerrainFix's code where it patched
 // first. These sites are patched when F4SE reports all plugins loaded, so the DLL load order doesn't matter.
 // Settings: MediumMasters.ini next to the DLL, [Fixes] bTerrain=1, bPrecombinesPrevis=1 (0 turns a group off).
@@ -153,7 +157,7 @@ static void Log(const char* fmt, ...) {
 // ---------------------------------------------------------------------------------------------------------------
 // Medium file tables. They are derived from the engine's light array (TESDataHandler +0xfd8) and nothing else: the
 // medium index of a file is its place among the medium-flagged files in that array, in array order. The table is
-// rebuilt whenever the array changes (it does on Main::PerformGameReset, when mods change from the in-game Mods
+// rebuilt after every add to the array (also on Main::PerformGameReset, when mods change from the in-game Mods
 // menu), into a new table that then replaces the old one, so threads reading the old one never see a half-built one.
 // A file's position in the array is its small index (0x372), which the engine also copies to its per-thread clones.
 
@@ -429,7 +433,7 @@ static uint8_t __cdecl Hook_CompileIndexForIDs(TESFile* file) {
     return FileCompileIndex(file);
 }
 
-// The 8 places that mask a form ID to the file's own object ID: 0xFFF light, 0xFFFF medium, 0xFFFFFF full.
+// The 9 places that mask a form ID to the file's own object ID: 0xFFF light, 0xFFFF medium, 0xFFFFFF full.
 static uint32_t __cdecl Hook_LocalIDMask(TESFile* file) {
     if (!file) return 0xFFFFFF;
     if (FileFlags(file) & kFlag_Light) return 0xFFF;
