@@ -7,34 +7,40 @@
   object ID must be 0001-FFFF (65,535 records). The medium flag is TES4 record flag 0x400 (Starfield's).
 
   Run it on the WHOLE plugin (select the plugin itself), with every plugin that has it as a master loaded too: their
-  overrides and references are updated along with it. Then save all changed plugins.
+  overrides and references are updated along with it. Then save all changed plugins. It is safe to run again on a
+  plugin it has already converted, for example after the Creation Kit dropped the flag.
 
-  Refused: a plugin that is ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
+  Refused, with nothing changed: a selection that leaves out some of the plugin's own records (a partial selection or a
+  filter), and a plugin that is ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
   load-order FormID: remove the flag, save, restart xEdit, run again).
   New worldspaces are fine: MediumMasters.dll loads their terrain, precombines and previs for medium plugins.
 
   Who gets a slot, in this order (see Rank):
     A. records already at 0x0001-0xFFFF that a save can know (rank 0-2) keep their IDs;
     B. everyone else wants its lower 4 digits, handled by rank, then FormID: 0 = things a save stores by ID (weapons,
-       armor, books, placed refs, quests, NPCs, perks, globals...), 1 = object mods, 2 = loose mods, effects, lists,
-       outfits, 3 = the rest (keywords, sounds, recipes, statics, naming rules, material swaps, messages...). Rank-3
-       records that are already in range compete here too;
+       armor, books, placed refs, quests, NPCs, perks, globals...), 1 = object mods and static collections, 2 = loose
+       mods, effects, lists, outfits, 3 = the rest (keywords, sounds, recipes, statics, naming rules, material swaps,
+       messages...). Rank-3 records that are already in range compete here too;
     C. records that lost their slot take the lowest free ID from $800 up (then from MinID up).
   Nothing changes until the plan is complete. Records moving to a free ID go first, so every slot is empty when its new
   owner arrives. Every change is written to Edit Scripts\MediumMasters.log (replaced on each run): a header line with
   the date, plugin and counts, then one line per change.
 
   Dialogue: voice files are named after the INFO's FormID, so a renumbered INFO would play silent. With
-  BakeFilenameOverride on (the default), before any ID changes, every INFO in the plugin gets a Filename Override
-  (IOVR) of '00' + its current 6-digit ID, replacing any IOVR it had (as eXoFilenameOverride does), and so do its
-  overrides in the other loaded plugins. Voice files then keep their names whatever the new IDs are.
+  BakeFilenameOverride on (the default), before any ID changes, every INFO that is new in the plugin gets a Filename
+  Override (IOVR) of '00' + its current 6-digit ID, and so do its overrides in the other loaded plugins. Voice files
+  then keep their names whatever the new IDs are. An INFO that already has an IOVR keeps it: it names the voice files
+  in use, from the plugin's author or from an earlier run of this script.
 
-  Then: the header version is set to 1.0, Next Object ID to one above the highest object ID in use (MediumMasters
+  Then the plugin is read again: if any record of its own is still outside 0001-FFFF, it is not flagged.
+
+  Last: the header version is set to 1.0, Next Object ID to one above the highest object ID in use (MediumMasters
   loads a medium-flagged plugin as a full one when that value is above 010000, so a plugin flagged by accident can't
   lose records), and the medium flag is set.
 
   Check the log for: NPC_ (FaceGen files are named by FormID), CELL (precombined meshes are named by cell FormID),
-  and anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
+  SCOL (Meshes\SCOL\<plugin>\CM<FormID>.NIF; static collections already in range keep their IDs), and
+  anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
   FO4Edit does not show the medium flag: it names only the ESM, Optimized, Localized, ESL and Update header flags and
   hides the rest, so the script prints the raw flags value instead (0x400 set = medium). Editing the Record Flags row
@@ -43,7 +49,7 @@
 unit MediumMastersSetMediumFlag;
 
 const
-	BakeFilenameOverride = True;    // every INFO gets an IOVR of its current ID before renumbering (see above)
+	BakeFilenameOverride = True;    // every new INFO without an IOVR gets one of its current ID before renumbering
 	LogName = 'MediumMasters.log';
 	MediumFlag = $400;
 
@@ -51,7 +57,7 @@ var
 	Plugin: IInterface;
 	PluginName: string;
 	All, Reserved, KeepList, MoveList, Map: TStringList;
-	nKept, nSame, nMoved, nErr, nIOVR: Integer;
+	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL: Integer;
 	MinID, MaxUsed: Cardinal;
 	HasCELL, IsBroken, SkipPlugins: Boolean;
 
@@ -60,7 +66,7 @@ begin
 	if (sig = 'WEAP') or (sig = 'ARMO') or (sig = 'AMMO') or (sig = 'ALCH') or (sig = 'BOOK') or (sig = 'NOTE') or
 	   (sig = 'KEYM') or (sig = 'REFR') or (sig = 'ACHR') or (sig = 'QUST') or (sig = 'NPC_') or (sig = 'PERK') or
 	   (sig = 'GLOB') or (sig = 'CELL') or (sig = 'LCTN') then Result := 0
-	else if sig = 'OMOD' then Result := 1
+	else if (sig = 'OMOD') or (sig = 'SCOL') then Result := 1   // SCOL: its mesh file is named by its FormID
 	else if (sig = 'MISC') or (sig = 'ENCH') or (sig = 'MGEF') or (sig = 'SPEL') or (sig = 'LVLI') or (sig = 'LVLN') or
 	   (sig = 'FLST') or (sig = 'RACE') or (sig = 'OTFT') or (sig = 'FACT') then Result := 2
 	else Result := 3;
@@ -110,13 +116,28 @@ begin
 	Result := GetElementNativeValues(ElementByIndex(f, 0), 'Record Header\Record Flags');
 end;
 
-// eXoFilenameOverride: IOVR = '00' + the INFO's current 6-digit ID, replacing any IOVR it has
-procedure SetIOVR(e: IInterface);
+// A record that is new in this plugin: not an override, and not injected into a master's ID range
+function IsOwnRecord(e: IInterface): Boolean;
+begin
+	Result := (Signature(e) <> 'TES4') and IsMaster(e) and not IsInjected(e);
+end;
+
+// The INFO's Filename Override, '' if it has none
+function GetIOVR(e: IInterface): string;
 var
 	iovr: IInterface;
-	val: string;
 begin
-	val := '00' + IntToHex(GetLoadOrderFormID(e) and $FFFFFF, 6);
+	Result := '';
+	iovr := ElementBySignature(e, 'IOVR');
+	if Assigned(iovr) then Result := Trim(GetEditValue(iovr));
+end;
+
+// Sets the INFO's Filename Override, unless it has one already
+procedure SetIOVR(e: IInterface; val: string);
+var
+	iovr: IInterface;
+begin
+	if GetIOVR(e) <> '' then begin Inc(nOwnIOVR); Exit; end;
 	iovr := ElementBySignature(e, 'IOVR');
 	if not Assigned(iovr) then
 		iovr := Add(e, 'IOVR', True);
@@ -127,22 +148,55 @@ begin
 		AddMessage('Warning: could not add a Filename Override to ' + Name(e) + ', its voice files will need renaming');
 end;
 
-// Every INFO in the plugin, and their overrides in the other loaded plugins
+// Every new INFO in the plugin, and their overrides in the other loaded plugins. '00' + the INFO's current 6-digit ID,
+// as eXoFilenameOverride does; an override without an IOVR gets what the INFO itself has.
 procedure BakeIOVRs;
 var
 	i, j: Integer;
 	r, ovr: IInterface;
+	val: string;
 begin
 	for i := 0 to RecordCount(Plugin) - 1 do begin
 		r := RecordByIndex(Plugin, i);
 		if Signature(r) <> 'INFO' then Continue;
-		SetIOVR(r);
-		if IsMaster(r) then
-			for j := 0 to OverrideCount(r) - 1 do begin
-				ovr := OverrideByIndex(r, j);
-				if IsEditable(ovr) then SetIOVR(ovr)
-				else AddMessage('Warning: ' + Name(ovr) + ' cannot be edited; its IOVR was not set');
-			end;
+		if not IsOwnRecord(r) then Continue;                 // an override's FormID does not change
+		SetIOVR(r, '00' + IntToHex(GetLoadOrderFormID(r) and $FFFFFF, 6));
+		val := GetIOVR(r);
+		if val = '' then Continue;
+		for j := 0 to OverrideCount(r) - 1 do begin
+			ovr := OverrideByIndex(r, j);
+			if IsEditable(ovr) then SetIOVR(ovr, val)
+			else if GetIOVR(ovr) = '' then AddMessage('Warning: ' + Name(ovr) + ' cannot be edited; its IOVR was not set');
+		end;
+	end;
+end;
+
+// The number of records that are new in the plugin, whether or not they were selected
+function CountOwnRecords: Integer;
+var
+	i: Integer;
+begin
+	Result := 0;
+	for i := 0 to RecordCount(Plugin) - 1 do
+		if IsOwnRecord(RecordByIndex(Plugin, i)) then Inc(Result);
+end;
+
+// Reads the plugin's own FormIDs again: raises MaxUsed to the highest, returns how many are not 0001-FFFF
+function CountOutOfRange: Integer;
+var
+	i: Integer;
+	r: IInterface;
+	id: Cardinal;
+begin
+	Result := 0;
+	for i := 0 to RecordCount(Plugin) - 1 do begin
+		r := RecordByIndex(Plugin, i);
+		if not IsOwnRecord(r) then Continue;
+		id := FormID(r) and $FFFFFF;
+		if (id < 1) or (id > $FFFF) then begin
+			Inc(Result);
+			if Result <= 20 then AddMessage('Error: ' + Name(r) + ' still has object ID ' + IntToHex(id, 6));
+		end else if id > MaxUsed then MaxUsed := id;
 	end;
 end;
 
@@ -156,6 +210,7 @@ begin
 	HasCELL := False; IsBroken := False; SkipPlugins := False;
 	MinID := 1;
 	MaxUsed := 0;
+	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0;
 	Result := 0;
 end;
 
@@ -185,9 +240,7 @@ begin
 		SkipPlugins := True;
 		Exit;
 	end;
-	if Signature(e) = 'TES4' then Exit;                   // the file header is not a record to renumber
-	if not IsMaster(e) then Exit;                         // overrides keep their master's FormID
-	if IsInjected(e) then Exit;                           // injected records live in a master's ID range
+	if not IsOwnRecord(e) then Exit;                      // overrides and injected records keep their FormIDs
 	if Signature(e) = 'CELL' then HasCELL := True;
 	All.AddObject(IntToStr(Rank(Signature(e))) + IntToHex(FormID(e) and $FFFFFF, 6), TObject(e));
 end;
@@ -196,7 +249,7 @@ function ChangeID(e: IInterface; id: Cardinal; how: string): Boolean;
 var
 	OldID, NewID: Cardinal;
 	j: Integer;
-	r, holder: IInterface;
+	r, ovr, holder: IInterface;
 	list: TList;
 begin
 	Result := False;
@@ -211,7 +264,14 @@ begin
 	// overrides in other loaded plugins first
 	list := TList.Create;
 	for j := 0 to OverrideCount(e) - 1 do list.Add(OverrideByIndex(e, j));
-	for j := 0 to list.Count - 1 do SetLoadOrderFormID(ObjectToElement(list[j]), NewID);
+	for j := 0 to list.Count - 1 do begin
+		ovr := ObjectToElement(list[j]);
+		SetLoadOrderFormID(ovr, NewID);
+		if (GetLoadOrderFormID(ovr) and $FFFFFF) <> id then begin
+			AddMessage('Error: could not change the FormID of the override ' + Name(ovr) + ' in ' + GetFileName(GetFile(ovr)));
+			Result := False;
+		end;
+	end;
 	list.Free;
 	// references (stop if one can't be changed, instead of looping forever)
 	while ReferencedByCount(e) > 0 do begin
@@ -223,6 +283,11 @@ begin
 		end;
 	end;
 	SetLoadOrderFormID(e, NewID);
+	if (GetLoadOrderFormID(e) and $FFFFFF) <> id then begin
+		AddMessage('Error: could not change the FormID of ' + Name(e));
+		Result := False;
+	end;
+	if Signature(e) = 'SCOL' then Inc(nSCOL);
 	Map.Add(IntToHex(OldID and $FFFFFF, 6) + ' -> ' + IntToHex(id, 6) + '  ' + how + '  ' + Signature(e) + '  ' + EditorID(e));
 	if not Result then begin
 		AddMessage('Error: ' + Signature(e) + ' ' + IntToHex(OldID, 8) + ' only partially converted to ' + IntToHex(NewID, 8));
@@ -235,16 +300,28 @@ var
 	i: Integer;
 	e, el: IInterface;
 	fid, slot, cursor, cursorLow, flags: Cardinal;
+	nOwn, nBad: Integer;
 begin
 	Result := 0;
 	if not Assigned(Plugin) then Exit;
+	// Records that were not selected would keep IDs above FFFF, or hold an ID this script gives to another record
+	nOwn := CountOwnRecords;
+	if All.Count <> nOwn then begin
+		AddMessage('Error: ' + PluginName + ' has ' + IntToStr(nOwn) + ' records of its own but only ' + IntToStr(All.Count) +
+			' were selected, nothing changed. Remove any filter, select the plugin itself and run this again.');
+		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
+		Exit;
+	end;
 	All.Sort;   // rank, then FormID
 
 	// A. in-range records a save can know keep their IDs
 	for i := 0 to All.Count - 1 do begin
 		e := ObjectToElement(All.Objects[i]);
 		fid := FormID(e) and $FFFFFF;
-		if (fid >= 1) and (fid <= $FFFF) and (Rank(Signature(e)) < 3) then Reserve(fid);
+		if (fid >= 1) and (fid <= $FFFF) and (Rank(Signature(e)) < 3) then begin
+			Reserve(fid);
+			Inc(nSame);
+		end;
 	end;
 	// B. everyone else wants its lower 4 digits
 	for i := 0 to All.Count - 1 do begin
@@ -291,15 +368,26 @@ begin
 			if (FormID(e) and $FFFFFF) = slot then Inc(nSame)
 			else if ChangeID(e, slot, 'kept digits') then Inc(nKept);
 		end;
+		// check the result in the plugin itself, not only the calls that made it
+		nBad := CountOutOfRange;
+		if nBad > 0 then begin
+			AddMessage('Error: ' + IntToStr(nBad) + ' records still have object IDs outside 0001-FFFF');
+			IsBroken := True; nErr := nErr + nBad;
+		end;
 	end;
 
 	Map.Insert(0, '; ' + DateTimeToStr(Now) + '  ' + PluginName + ': ' + IntToStr(nKept) + ' kept their lower 4 digits, ' +
-		IntToStr(nSame) + ' already in range, ' + IntToStr(nMoved) + ' moved, ' + IntToStr(nIOVR) + ' filename overrides, ' +
+		IntToStr(nSame) + ' already in range, ' + IntToStr(nMoved) + ' moved, ' + IntToStr(nIOVR) + ' filename overrides set, ' +
+		IntToStr(nOwnIOVR) + ' left as they were, ' +
 		IntToStr(nErr) + ' errors');
 	Map.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
 	AddMessage('Info: ' + IntToStr(nKept) + ' kept their lower 4 digits, ' + IntToStr(nSame) + ' already in range, ' +
-		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nErr) +
+		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nOwnIOVR) +
+		' left as they were, ' + IntToStr(nErr) +
 		' errors. Log: Edit Scripts\' + LogName);
+	if nSCOL > 0 then
+		AddMessage('Warning: ' + IntToStr(nSCOL) + ' static collections (SCOL) got a new FormID. Their meshes are named by it' +
+			' (Meshes\SCOL\' + PluginName + '\CM<FormID>.NIF): rename them as listed in the log.');
 	if HasCELL then
 		AddMessage('Warning: Plugin has new CELL(s). New cells in ESLs break when other mods override them (game bug);' +
 			' medium masters sit in the same light-plugin list, so test those cells in game.');
