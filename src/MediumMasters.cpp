@@ -535,6 +535,7 @@ static ResolveFormId_t s_f4seResolveFormId = nullptr;
 
 static volatile LONG s_f4seMediumResolved = 0, s_f4seMediumDropped = 0;   // medium IDs F4SE asked about during one load
 static volatile LONG* s_visSkipped = nullptr;   // count of FD registrations kept out of the previs object map (in the cave)
+static volatile LONG s_landDynamic = 0;         // medium LAND registered as a dynamic object
 static bool s_loadingSave = false;              // between F4SE's PreLoadGame and PostLoadGame messages
 
 // The plugin list of the save being loaded (BGSSaveLoadGame starts with it; LoadPluginList, 0x140cdf6d0, fills it
@@ -572,6 +573,41 @@ static bool Hook_F4SEResolveFormId(uint32_t formId, uint32_t* formIdOut) {
         return id != 0;
     }
     return s_f4seResolveFormId ? s_f4seResolveFormId(formId, formIdOut) : false;
+}
+
+// Terrain in cells with previs (TESObjectLAND::Attach3D, 0x1403a18f0). While previs is active the game draws only what
+// it finds by form ID in the previs object map, and what is on its list of dynamic objects. Medium LAND can't be in the
+// map (see the previs map patch), so it goes on the list, the way the game treats LAND made at run time: its node is
+// registered as a dynamic object, and its visibility callback, which turns the cell's grass on and off, is keyed by the
+// node. TESObjectLAND::Detach3D always takes back both kinds of registration. Calling this for a cell that is loaded
+// but not attached is safe: TESObjectLAND::UpdateCullState hides the terrain until the cell is attached.
+struct VisCallback {
+    void* fn;
+    void* cell;
+};
+typedef void (*UpdateIDto3DMap_t)(uint32_t id, void* obj);
+typedef void (*AddCallbackForID_t)(uint32_t id, const VisCallback* cb);
+typedef void (*AddCallbackForObj_t)(void* obj, const VisCallback* cb);
+typedef void (*RegisterDynamicObject_t)(void* visibilityData, void* obj);
+typedef void* (*GetChildNode_t)(void* cell, uint32_t child);
+
+static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
+    if ((id >> 24) != 0xFD) {
+        ((UpdateIDto3DMap_t)Addr(0x142809160))(id, landNode);
+        return;
+    }
+    if (!landNode) return;
+    ((RegisterDynamicObject_t)Addr(0x1427af460))(*(void**)Addr(0x1458d0aa8), landNode);
+    InterlockedIncrement(&s_landDynamic);
+}
+
+static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
+    if ((id >> 24) != 0xFD) {
+        ((AddCallbackForID_t)Addr(0x142809310))(id, cb);
+        return;
+    }
+    void* landNode = cb->cell ? ((GetChildNode_t)Addr(0x140109d10))(cb->cell, 2) : nullptr;
+    if (landNode) ((AddCallbackForObj_t)Addr(0x142809720))(landNode, cb);
 }
 
 typedef bool (*ResolveHandle_t)(uint64_t handle, uint64_t* handleOut);
@@ -702,7 +738,8 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
         break;
     case F4SEMessagingInterface::kMessage_PostLoadGame:
         if (s_visSkipped)
-            Log("previs map: %ld medium registrations kept out so far this session", *s_visSkipped);
+            Log("previs map: %ld medium registrations kept out so far this session, %ld medium terrain cells drawn as dynamic",
+                *s_visSkipped, s_landDynamic);
         if (s_f4seMediumResolved || s_f4seMediumDropped)
             Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded)",
                 s_f4seMediumResolved, s_f4seMediumDropped);
@@ -1073,7 +1110,7 @@ static void ApplyDeferred() {
     // reference or LAND registered under its FDmmyyyy form ID can overwrite or remove a precombine's entry. The 10 call
     // sites that pass a real form ID skip FD IDs; the 4 precombine sites are untouched. The previs culling loops never
     // build FDmmyyyy anyway, so medium plugins' own loose references were never culled by previs: nothing is lost.
-    // LAND visibility callbacks (Add/RemoveVisibilityCallBackForID) are left as they are.
+    // Medium LAND still has to be drawn there, so Attach3D gets its own hooks (see Hook_LandUpdateMap).
     {
         static const uint64_t kVisSites[10] = {
             0x14039cf37, 0x14039cf69,   // TESObjectLAND::SetFormID
@@ -1116,8 +1153,25 @@ static void ApplyDeferred() {
             if (!cave) Log("ERROR: no room for the previs map fix; not installed");
             else {
                 s_visSkipped = (volatile LONG*)(cave + cnt);
-                for (uint64_t va : kVisSites) Write5(va, va == 0x140410b64 ? 0xE9 : 0xE8, cave);
-                Log("previs map fix installed: medium form IDs are kept out of the previs object map (10 sites)");
+                // The hooks call the functions that Attach3D itself calls for LAND made at run time: check they are there
+                static const struct { uint64_t va, to; } kLandCalls[] = {
+                    {0x1403a19c0, 0x140109d10},   // TESObjectCELL::GetChildNode
+                    {0x1403a19d2, 0x1427af460},   // MultiCellVisibilityData::RegisterDynamicObject
+                    {0x1403a19f4, 0x142809720},   // BSPreCulledObjects::AddVisibilityCallBackForObj
+                    {0x1403a1a59, 0x142809310},   // BSPreCulledObjects::AddVisibilityCallBackForID
+                };
+                bool land = BytesAt(Addr(0x1403a19c5), "488b0ddcf05205");   // mov rcx, [1458D0AA8h]
+                for (const auto& call : kLandCalls) land = land && Rel32Target(Addr(call.va), 0xE8) == Addr(call.to);
+                uint8_t* landMap = land ? AbsJumpStub((void*)&Hook_LandUpdateMap) : nullptr;
+                uint8_t* landCallback = landMap ? AbsJumpStub((void*)&Hook_LandAddCallback) : nullptr;
+                land = landCallback != nullptr;
+                for (uint64_t va : kVisSites)
+                    Write5(va, va == 0x140410b64 ? 0xE9 : 0xE8, land && va == 0x1403a1a3b ? landMap : cave);
+                if (land) Write5(0x1403a1a59, 0xE8, landCallback);
+                else Log("ERROR: TESObjectLAND::Attach3D does not match 1.10.163: terrain of medium worldspaces may not be "
+                         "drawn where the worldspace has previs");
+                Log("previs map fix installed: medium form IDs are kept out of the previs object map (10 sites)%s",
+                    land ? "; medium terrain is drawn as a dynamic object" : "");
             }
         }
     }
@@ -1325,6 +1379,7 @@ __declspec(dllexport) int MM_TestReadSaveList(const char* saveName) {
     ReadSaveMediumList(saveName);
     return s_haveSaveMediumNames ? (int)s_saveMediumNames.size() : -1;
 }
+__declspec(dllexport) long MM_TestLandDynamic() { return s_landDynamic; }
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
     s_haveSaveMediumNames = count != 0;

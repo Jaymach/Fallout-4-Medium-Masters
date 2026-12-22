@@ -15,6 +15,14 @@ typedef bool (*TestIsSmall_t)(void*);
 typedef void (*TestCheck_t)();
 typedef void (*TestSetSaveNames_t)(const char* const*, uint32_t);
 
+// Stand-ins for the game's visibility functions (test 16): they record their last call
+struct VisCalls { uint32_t mapId; void* mapObj; void* dynData; void* dynObj; uint32_t cbId; void* cbObj; void* cbCell; };
+static VisCalls g_vis;
+static void FakeUpdateMap(uint32_t id, void* obj) { g_vis.mapId = id; g_vis.mapObj = obj; }
+static void FakeRegisterDynamic(void* data, void* obj) { g_vis.dynData = data; g_vis.dynObj = obj; }
+static void FakeCallbackForID(uint32_t id, void* const* cb) { g_vis.cbId = id; g_vis.cbCell = cb[1]; }
+static void FakeCallbackForObj(void* obj, void* const* cb) { g_vis.cbObj = obj; g_vis.cbCell = cb[1]; }
+
 static const uintptr_t kBase = 0x140000000ULL;
 static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
@@ -130,6 +138,8 @@ int main(int argc, char** argv) {
     const bool esl = argc > 4 && strcmp(argv[4], "esl") == 0;
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
+    const bool landClash = argc > 4 && strcmp(argv[4], "landclash") == 0;
+    if (landClash) { *(uint8_t*)0x1403a1a59 = 0x90; printf("mode: another plugin changed the terrain callback site first\n"); }
     if (visClash) { *(uint8_t*)0x140405a9d = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
     if (geomClash) { *(uint8_t*)0x1405b900d = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
     if (esl) {
@@ -458,8 +468,12 @@ int main(int argc, char** argv) {
         } else {
             void* cave = CallTarget(sites[0]);
             bool same = true;
-            for (uint64_t va : sites) same &= CallTarget(va) == cave && (uintptr_t)cave != 0x142809160;
-            Check("previs map: all 10 sites go to the FD filter", same, 1);
+            for (uint64_t va : sites)
+                if (va != 0x1403a1a3b) same &= CallTarget(va) == cave && (uintptr_t)cave != 0x142809160;
+            Check("previs map: the 9 sites other than Attach3D go to the FD filter", same, 1);
+            Check(landClash ? "previs map clash: Attach3D goes to the FD filter too" : "previs map: Attach3D goes to the terrain hook",
+                  CallTarget(0x1403a1a3b) == cave, landClash);
+            Check("previs map: Attach3D's site is not left as shipped", (uintptr_t)CallTarget(0x1403a1a3b) != 0x142809160, 1);
             Check("previs map: water-remove site is still a tail jump", *(uint8_t*)0x140410b64, 0xE9);
             Check("previs map: the other 9 are still calls", *(uint8_t*)0x1404017fa == 0xE8 && *(uint8_t*)0x14039cf37 == 0xE8, 1);
             // stand-in for UpdateIDto3DMap: mov eax, 12345678h; ret
@@ -480,6 +494,65 @@ int main(int argc, char** argv) {
             Check("previs map: created FF000ABC registered", vis(0xFF000ABC, nullptr), 0x12345678);
             Check("previs map: counter unchanged by others", cnt() - c0, 2);
             memcpy((void*)0x142809160, keep6, 6);
+            if (landClash) Check("terrain clash: changed site left as found", *(uint8_t*)0x1403a1a59, 0x90);
+            else {
+                // Run the game's own code in TESObjectLAND::Attach3D, 1403A1984 to 1403A1A5E, on a fake LAND, with the
+                // four visibility functions replaced by stand-ins
+                static const uint64_t fns[4] = {0x142809160, 0x1427af460, 0x142809310, 0x142809720};
+                void* fakes[4] = {(void*)&FakeUpdateMap, (void*)&FakeRegisterDynamic, (void*)&FakeCallbackForID, (void*)&FakeCallbackForObj};
+                uint8_t keep[5][14];
+                for (int i = 0; i < 4; i++) { memcpy(keep[i], (void*)fns[i], 14); AbsJmpAt((uint8_t*)fns[i], fakes[i]); }
+                static const uint8_t in[] = {0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57,   // push all
+                    0x48,0x81,0xEC,0x08,0x02,0,0, 0x48,0x8D,0xAC,0x24,0,1,0,0, 0x48,0x89,0xCE,   // sub rsp, 208h; lea rbp, [rsp+100h]; mov rsi, rcx
+                    0x48,0xB8, 0x84,0x19,0x3A,0x40,0x01,0,0,0, 0xFF,0xE0};                       // mov rax, 1403A1984h; jmp rax
+                static const uint8_t out[] = {0x48,0x81,0xC4,0x08,0x02,0,0, 0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3};
+                memcpy(g_thunks + 0x200, in, sizeof(in));
+                memcpy(g_thunks + 0x280, out, sizeof(out));
+                memcpy(keep[4], (void*)0x1403a1a5e, 14);
+                AbsJmpAt((uint8_t*)0x1403a1a5e, g_thunks + 0x280);
+                uint8_t* visData = (uint8_t*)calloc(1, 64);
+                void* keepData = *(void**)0x1458d0aa8;
+                *(void**)0x1458d0aa8 = visData;
+                uint8_t* landNode = (uint8_t*)calloc(1, 0x200);
+                void* children[4] = {nullptr, nullptr, landNode, nullptr};
+                uint8_t* node = (uint8_t*)calloc(1, 0x200);          // the cell's 3D: child 2 is the land node
+                *(void***)(node + 0x128) = children;
+                *(uint16_t*)(node + 0x132) = 4;
+                uint8_t* loaded = (uint8_t*)calloc(1, 0x300);
+                *(void**)(loaded + 0x1c0) = node;
+                uint8_t* fakeCell = (uint8_t*)calloc(1, 0x200);
+                *(void**)(fakeCell + 0xd0) = loaded;
+                fakeCell[0x44] = 3;                                  // loaded, not attached: the usual state here
+                uint8_t* land = (uint8_t*)calloc(1, 0x100);
+                *(void**)(land + 0x30) = fakeCell;
+                typedef void (*Attach_t)(void*);
+                Attach_t attach = (Attach_t)(g_thunks + 0x200);
+                typedef long (*Cnt2_t)();
+                Cnt2_t landCnt = (Cnt2_t)GetProcAddress(dll, "MM_TestLandDynamic");
+                auto run = [&](uint32_t landId, uint32_t cellId, uint32_t landFlags) {
+                    memset(&g_vis, 0, sizeof(g_vis));
+                    *(uint32_t*)(land + 0x14) = landId; *(uint32_t*)(fakeCell + 0x14) = cellId; *(uint32_t*)(land + 0x28) = landFlags;
+                    attach(land);
+                };
+                run(0xFD010802, 0xFD010801, 0);
+                Check("terrain: medium LAND is registered as dynamic", g_vis.dynObj == landNode && g_vis.dynData == visData, 1);
+                Check("terrain: medium LAND is kept out of the map", g_vis.mapId, 0);
+                Check("terrain: medium LAND's callback is keyed by its node", g_vis.cbObj == landNode && g_vis.cbCell == fakeCell && g_vis.cbId == 0, 1);
+                run(0xFF000900, 0xFD010801, 0x400);                  // no LAND record: the cell's ID is used
+                Check("terrain: LAND under a medium cell's ID is registered as dynamic", g_vis.dynObj == landNode && g_vis.cbObj == landNode, 1);
+                Check("terrain: counter +2", landCnt(), 2);
+                run(0x2A000802, 0x2A000801, 0);
+                Check("terrain: full LAND goes in the map as before", g_vis.mapId == 0x2A000802 && g_vis.mapObj == landNode && !g_vis.dynObj, 1);
+                Check("terrain: full LAND's callback is keyed by its ID", g_vis.cbId == 0x2A000802 && g_vis.cbCell == fakeCell && !g_vis.cbObj, 1);
+                run(0xFE012802, 0xFE012801, 0);
+                Check("terrain: light LAND goes in the map as before", g_vis.mapId == 0xFE012802 && g_vis.cbId == 0xFE012802 && !g_vis.dynObj, 1);
+                *(uint16_t*)(node + 0x132) = 0;                      // no land node
+                run(0xFD010802, 0xFD010801, 0);
+                Check("terrain: medium LAND without a node: nothing registered", !g_vis.dynObj && !g_vis.cbObj && !g_vis.cbId, 1);
+                *(void**)0x1458d0aa8 = keepData;
+                memcpy((void*)0x1403a1a5e, keep[4], 14);
+                for (int i = 0; i < 4; i++) memcpy((void*)fns[i], keep[i], 14);
+            }
         }
     }
 
