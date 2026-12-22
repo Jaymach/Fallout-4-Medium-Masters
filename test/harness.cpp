@@ -483,6 +483,45 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 18. Save companion file (<save>.fos.mm); the live medium list is [MediumTwo.esm]
+    {
+        typedef void (*Str_t)(const char*);
+        typedef int (*Read_t)(const char*);
+        Str_t setDir = (Str_t)GetProcAddress(dll, "MM_TestSetMyGamesDir");
+        Str_t writeList = (Str_t)GetProcAddress(dll, "MM_TestWriteSaveList");
+        Read_t readList = (Read_t)GetProcAddress(dll, "MM_TestReadSaveList");
+        std::string dir = std::string(argv[3]) + "\\";
+        CreateDirectoryA((dir + "Saves").c_str(), NULL);
+        setDir(dir.c_str());
+        std::string file = dir + "Saves\\Test.fos.mm", temp = file + ".tmp";
+        auto put = [&](const char* text) { FILE* w = fopen(file.c_str(), "wb"); fputs(text, w); fclose(w); };
+        auto exists = [](const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+        DeleteFileA(file.c_str());
+        Check("save list: no file", readList("Test"), (uint64_t)-1);
+        writeList("Test");
+        Check("save list: written and read back, 1 name", readList("Test"), 1);
+        Check("save list: FD00F00D -> MediumTwo, FD00F00D", convert(&save, 0xFD00F00D), 0xFD00F00D);
+        Check("save list: no temporary file left", exists(temp), 0);
+        put("MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\nend\n");
+        Check("save list: complete list of 2", readList("Test"), 2);
+        put("MediumMasters 2 2\nMediumTwo.esm\n");
+        Check("save list: cut after a line -> not used", readList("Test"), (uint64_t)-1);
+        put("MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\n");
+        Check("save list: no end line -> not used", readList("Test"), (uint64_t)-1);
+        put("");
+        Check("save list: empty file -> not used", readList("Test"), (uint64_t)-1);
+        put("MediumTwo.esm\r\nMediumOne.esp\r\n");
+        Check("save list: beta 1 format still read", readList("Test"), 2);
+        put("MediumTwo.esm\r\nMediumOn");
+        Check("save list: beta 1 format, cut -> not used", readList("Test"), (uint64_t)-1);
+        CreateDirectoryA(temp.c_str(), NULL);   // makes the write fail
+        put("MediumOne.esp\r\n");
+        writeList("Test");
+        Check("save list: failed write removes the older list", exists(file), 0);
+        RemoveDirectoryA(temp.c_str());
+        setSaveNames(nullptr, 0);
+    }
+
     // 17. Integrity check: overwrite one patched byte
     uint8_t keep = *(uint8_t*)A(0x1403ed60e);
     *(uint8_t*)A(0x1403ed60e) = 0x90;

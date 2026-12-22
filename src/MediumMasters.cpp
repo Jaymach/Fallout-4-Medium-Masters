@@ -588,7 +588,9 @@ static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Save companion file: <save>.fos.mm, one medium plugin name per line in medium index order
+// Save companion file: <save>.fos.mm, the save's medium plugins in medium index order. Lines: "MediumMasters 2 <count>",
+// one plugin name each, "end". (Format 1, beta 1: only the names.) A file that is cut short is not used: a wrong order
+// would give every FD form ID in the save to the wrong plugin.
 
 static std::string SavePath(const char* saveName) {
     std::string local = "Saves\\";
@@ -612,28 +614,77 @@ static void WriteSaveMediumList(const char* saveName) {
         DeleteFileA(path.c_str());
         return;
     }
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) {
-        Log("could not write %s", path.c_str());
-        return;
+    // Written under another name and then moved into place, so a crash or a full disk can't leave half a list
+    std::string temp = path + ".tmp";
+    FILE* f = fopen(temp.c_str(), "w");
+    bool ok = f != nullptr;
+    if (f) {
+        ok = fprintf(f, "MediumMasters 2 %u\n", t->count) > 0;
+        for (uint32_t i = 0; i < t->count; i++) ok = fprintf(f, "%s\n", FileName(t->medium[i])) > 0 && ok;
+        ok = fputs("end\n", f) >= 0 && ok;
+        ok = fclose(f) == 0 && ok;
     }
-    for (uint32_t i = 0; i < t->count; i++) fprintf(f, "%s\n", t->medium[i] ? FileName(t->medium[i]) : "");
-    fclose(f);
+    if (ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+    Log("ERROR: could not write %s: the save does not record its medium plugins; keep them in this order until the next "
+        "save", path.c_str());
+    DeleteFileA(temp.c_str());
+    DeleteFileA(path.c_str());   // an older save's list under this name would be worse than none
+}
+
+static bool IsPluginName(const std::string& s) {
+    if (s.size() < 5) return false;
+    const char* ext = s.c_str() + s.size() - 4;
+    return _stricmp(ext, ".esp") == 0 || _stricmp(ext, ".esm") == 0 || _stricmp(ext, ".esl") == 0;
+}
+
+// The names in a companion file's text; false if it is not a complete list
+static bool ParseSaveMediumList(const std::string& text, std::vector<std::string>* names) {
+    std::vector<std::string> lines;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) return false;   // every line is ended when it is written
+        std::string line = text.substr(at, end - at);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        at = end + 1;
+    }
+    if (lines.empty()) return false;
+    static const char kHeader[] = "MediumMasters 2 ";
+    if (lines[0].compare(0, sizeof(kHeader) - 1, kHeader) == 0) {
+        size_t count = strtoul(lines[0].c_str() + sizeof(kHeader) - 1, nullptr, 10);
+        if (lines.size() != count + 2 || lines.back() != "end") return false;
+        lines.erase(lines.begin());
+        lines.pop_back();
+    }
+    if (lines.empty() || lines.size() > kMaxMedium) return false;
+    for (const std::string& line : lines)
+        if (!IsPluginName(line)) return false;
+    names->swap(lines);
+    return true;
 }
 
 static void ReadSaveMediumList(const char* saveName) {
     s_saveMediumNames.clear();
     s_haveSaveMediumNames = false;
     std::string path = SavePath(saveName);
-    FILE* f = fopen(path.c_str(), "r");
-    if (!f) return;   // no medium plugins in that save, or saved before this plugin: the save's own order is used
-    char line[MAX_PATH + 4];
-    while (fgets(line, sizeof(line), f)) {
-        size_t n = strlen(line);
-        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        s_saveMediumNames.push_back(line);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) {
+        // No medium plugins in that save, or its companion file was not kept: the save's own plugin order is used
+        if (Table()->count != 0)
+            Log("save %s: no list of medium plugins (%s); using the save's own plugin order", saveName, path.c_str());
+        return;
     }
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+    bool readOk = ferror(f) == 0;
     fclose(f);
+    if (!readOk || !ParseSaveMediumList(text, &s_saveMediumNames)) {
+        Log("ERROR: save %s: %s is incomplete and is not used; using the save's own plugin order", saveName, path.c_str());
+        return;
+    }
     s_haveSaveMediumNames = true;
     Log("save %s: %u medium plugins recorded", saveName, (unsigned)s_saveMediumNames.size());
 }
@@ -1267,6 +1318,13 @@ __declspec(dllexport) uint8_t* MM_TestCave(size_t* used) {
     return s_cave;
 }
 __declspec(dllexport) void MM_TestSetLoading(bool on) { s_loadingSave = on; }
+__declspec(dllexport) void MM_TestSetMyGamesDir(const char* dir) { g_myGamesDir = dir; }
+__declspec(dllexport) void MM_TestWriteSaveList(const char* saveName) { WriteSaveMediumList(saveName); }
+// Reads <save>.fos.mm; returns the number of names, or -1 if there is no usable list
+__declspec(dllexport) int MM_TestReadSaveList(const char* saveName) {
+    ReadSaveMediumList(saveName);
+    return s_haveSaveMediumNames ? (int)s_saveMediumNames.size() : -1;
+}
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
     s_haveSaveMediumNames = count != 0;
