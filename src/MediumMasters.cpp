@@ -335,26 +335,48 @@ static TESFile* __cdecl Hook_ConstructFormsGetFile(void* self, uint32_t formID) 
     return Hook_LiveLookup(formID);
 }
 
-static TESFile* LiveMediumByName(const std::string& name) {
+// A loaded plugin of that name, whatever type it has now. Mediums first: they are the usual answer.
+static TESFile* LiveFileByName(const std::string& name) {
     MediumTable* t = Table();
     for (uint32_t i = 0; i < t->count; i++)
         if (t->medium[i] && _stricmp(FileName(t->medium[i]), name.c_str()) == 0) return t->medium[i];
+    TESFileCollection* coll = LiveCollection();
+    if (!coll) return nullptr;
+    for (uint32_t i = 0; i < coll->filesSize; i++)
+        if (coll->files[i] && _stricmp(FileName(coll->files[i]), name.c_str()) == 0) return coll->files[i];
+    for (uint32_t i = 0; i < coll->smallSize; i++)
+        if (coll->smallFiles[i] && _stricmp(FileName(coll->smallFiles[i]), name.c_str()) == 0) return coll->smallFiles[i];
     return nullptr;
+}
+
+// A form ID from a save, whose file is now `file`, in the current load order. The plugin may have changed type since
+// the save, so the load-order digits of the old type (FEmmm, FDmm) must not end up in the object ID. 0 if the ID can't
+// exist in the file any more.
+static uint32_t SavedIDToLive(TESFile* file, uint32_t formID, bool wasMedium) {
+    uint32_t id = formID & 0xFFFFFF;
+    if (wasMedium) {
+        id &= 0xFFFF;
+        if ((FileFlags(file) & kFlag_Light) && id > 0xFFF) return 0;   // now light: no room for it
+    } else if ((formID >> 24) == 0xFE && IsActiveMedium(file, nullptr)) {
+        id &= 0xFFF;
+    }
+    Hook_AdjustFormIDFileIndex(file, &id);
+    return id;
 }
 
 // Save load: a form ID in the save's load order -> the current load order (0x140cde410). 0 if its file is gone.
 static uint32_t __cdecl Hook_SaveConvertFormID(TESFileCollection* saveColl, uint32_t formID) {
     TESFile* file = nullptr;
+    bool wasMedium = false;
     if ((formID >> 24) == 0xFD && s_haveSaveMediumNames) {
         uint32_t m = (formID >> 16) & 0xFF;
-        if (m < s_saveMediumNames.size()) file = LiveMediumByName(s_saveMediumNames[m]);
+        if (m < s_saveMediumNames.size()) file = LiveFileByName(s_saveMediumNames[m]);
+        wasMedium = true;
     } else {
         file = Hook_CollectionLookup(saveColl, formID);
+        wasMedium = (formID >> 24) == 0xFD && CollectionHasMedium(saveColl);
     }
-    if (!file) return 0;
-    uint32_t id = formID;
-    Hook_AdjustFormIDFileIndex(file, &id);
-    return id;
+    return file ? SavedIDToLive(file, formID, wasMedium) : 0;
 }
 
 // Replaces the GetSmallFile call where a file is put in the full or light array (4 sites): medium files go in the
@@ -507,32 +529,47 @@ static uint32_t __cdecl Hook_CdxIndex(TESFile* file) {
     return FileCompileIndex(file);
 }
 
-// F4SE's ResolveFormId (co-save data of other F4SE plugins) knows only FE: medium form IDs go through this first
+// F4SE's ResolveFormId (co-save data of other F4SE plugins) knows only full and light plugins: medium ones go first
 typedef bool (*ResolveFormId_t)(uint32_t formId, uint32_t* formIdOut);
 static ResolveFormId_t s_f4seResolveFormId = nullptr;
 
-static volatile LONG s_f4seMediumResolved = 0, s_f4seMediumDropped = 0;   // FD IDs F4SE asked about during one load
-static volatile LONG* s_visSkipped = nullptr;   // count of FD registrations kept out of the previs object map (in the cave)   // FD IDs F4SE asked about during one load
+static volatile LONG s_f4seMediumResolved = 0, s_f4seMediumDropped = 0;   // medium IDs F4SE asked about during one load
+static volatile LONG* s_visSkipped = nullptr;   // count of FD registrations kept out of the previs object map (in the cave)
+static bool s_loadingSave = false;              // between F4SE's PreLoadGame and PostLoadGame messages
+
+// The plugin list of the save being loaded (BGSSaveLoadGame starts with it; LoadPluginList, 0x140cdf6d0, fills it
+// before any form ID or co-save is read). Null outside a load: its file pointers may be out of date.
+static TESFileCollection* SaveCollection() {
+    return s_loadingSave ? *(TESFileCollection**)Addr(0x145a73360) : nullptr;
+}
+
+// Co-save form IDs that were medium in the save, or whose plugin is medium now. False: not one of those, F4SE's own
+// function handles it. (For a plugin that is medium now, F4SE would answer FE000xxx, another plugin's ID: it reads the
+// compile index FE as a full slot.) *idOut is 0 when the plugin is gone.
+static bool ResolveSavedMedium(uint32_t formId, uint32_t* idOut) {
+    uint32_t top = formId >> 24;
+    if (top == 0xFF) return false;
+    TESFileCollection* save = SaveCollection();
+    if (top == 0xFD && (s_haveSaveMediumNames || (save && CollectionHasMedium(save)))) {
+        *idOut = Hook_SaveConvertFormID(save, formId);
+    } else if (top == 0xFD && !save && Table()->count != 0) {
+        MediumTable* t = Table();
+        uint32_t m = (formId >> 16) & 0xFF;
+        *idOut = m < t->count ? SavedIDToLive(t->medium[m], formId, true) : 0;
+    } else {
+        TESFile* file = save ? Hook_CollectionLookup(save, formId) : nullptr;
+        if (!file || !IsActiveMedium(file, nullptr)) return false;
+        *idOut = SavedIDToLive(file, formId, false);
+    }
+    InterlockedIncrement(*idOut ? &s_f4seMediumResolved : &s_f4seMediumDropped);
+    return true;
+}
 
 static bool Hook_F4SEResolveFormId(uint32_t formId, uint32_t* formIdOut) {
-    if ((formId >> 24) == 0xFD && Table()->count != 0) {
-        uint32_t m = (formId >> 16) & 0xFF;
-        TESFile* file = nullptr;
-        if (s_haveSaveMediumNames) {
-            if (m < s_saveMediumNames.size()) file = LiveMediumByName(s_saveMediumNames[m]);
-        } else {
-            MediumTable* t = Table();
-            file = m < t->count ? t->medium[m] : nullptr;
-        }
-        if (!file) {
-            InterlockedIncrement(&s_f4seMediumDropped);
-            return false;
-        }
-        uint32_t id = formId;
-        Hook_AdjustFormIDFileIndex(file, &id);
-        *formIdOut = id;
-        InterlockedIncrement(&s_f4seMediumResolved);
-        return true;
+    uint32_t id = 0;
+    if (ResolveSavedMedium(formId, &id)) {
+        if (id) *formIdOut = id;
+        return id != 0;
     }
     return s_f4seResolveFormId ? s_f4seResolveFormId(formId, formIdOut) : false;
 }
@@ -542,11 +579,10 @@ static ResolveHandle_t s_f4seResolveHandle = nullptr;
 
 // F4SE's ResolveHandle (object handles in co-saves: the form ID is the low 32 bits)
 static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
-    if (((handle >> 24) & 0xFF) == 0xFD && Table()->count != 0) {
-        uint32_t id = 0;
-        if (!Hook_F4SEResolveFormId((uint32_t)handle, &id)) return false;
-        *handleOut = (handle & 0xFFFFFFFF00000000ULL) | id;
-        return true;
+    uint32_t id = 0;
+    if (ResolveSavedMedium((uint32_t)handle, &id)) {
+        if (id) *handleOut = (handle & 0xFFFFFFFF00000000ULL) | id;
+        return id != 0;
     }
     return s_f4seResolveHandle ? s_f4seResolveHandle(handle, handleOut) : false;
 }
@@ -610,14 +646,16 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
     case F4SEMessagingInterface::kMessage_PreLoadGame:
         InterlockedExchange(&s_f4seMediumResolved, 0);
         InterlockedExchange(&s_f4seMediumDropped, 0);
+        s_loadingSave = true;
         if (msg->data) ReadSaveMediumList((const char*)msg->data);
         break;
     case F4SEMessagingInterface::kMessage_PostLoadGame:
         if (s_visSkipped)
             Log("previs map: %ld medium registrations kept out so far this session", *s_visSkipped);
         if (s_f4seMediumResolved || s_f4seMediumDropped)
-            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded as medium)",
+            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded)",
                 s_f4seMediumResolved, s_f4seMediumDropped);
+        s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
         break;
@@ -1228,6 +1266,7 @@ __declspec(dllexport) uint8_t* MM_TestCave(size_t* used) {
     *used = s_caveUsed;
     return s_cave;
 }
+__declspec(dllexport) void MM_TestSetLoading(bool on) { s_loadingSave = on; }
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
     s_haveSaveMediumNames = count != 0;

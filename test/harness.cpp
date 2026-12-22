@@ -226,6 +226,20 @@ int main(int argc, char** argv) {
     Check("save (list) FD01F00D = MediumOne -> FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
     Check("save (list) FD020001 = removed plugin -> 0", convert(&save, 0xFD020001), 0);
     setSaveNames(nullptr, 0);
+    // plugins that changed type since the save: m1 was light 2 and m2 was full 05 there; two mediums are full/light now
+    Coll older = {};
+    void* olderFiles[6] = {nullptr, nullptr, nullptr, full, nullptr, m2};
+    void* olderSmall[3] = {nullptr, light, m1};
+    older.files = olderFiles; older.fsize = 6; older.small = olderSmall; older.ssize = 3;
+    Check("save: light FE002ABC, medium now -> FD000ABC", convert(&older, 0xFE002ABC), 0xFD000ABC);
+    Check("save: full 05001234, medium now -> FD011234", convert(&older, 0x05001234), 0xFD011234);
+    Check("save: light FE001ABC, still light -> FE000ABC", convert(&older, 0xFE001ABC), 0xFE000ABC);
+    const char* changed[] = {"MediumOne.esp", "FullPlugin.esp", "LightPlugin.esp"};
+    setSaveNames(changed, 3);
+    Check("save (list) FD01F00D, full now -> 0300F00D", convert(&older, 0xFD01F00D), 0x0300F00D);
+    Check("save (list) FD020ABC, light now -> FE000ABC", convert(&older, 0xFD020ABC), 0xFE000ABC);
+    Check("save (list) FD02F00D, light now, no such ID -> 0", convert(&older, 0xFD02F00D), 0);
+    setSaveNames(nullptr, 0);
 
     // 4. Cell block keys (0x1403ae720, 0x1403ae7b0): (own ID % 10) and (own ID % 100 / 10)
     struct FakeSources { void** files; int32_t count; };
@@ -260,6 +274,26 @@ int main(int argc, char** argv) {
     Check("F4SE resolve FD00F00D (list: MediumTwo) -> FD01F00D", (resolve(0xFD00F00D, &r), r), 0xFD01F00D);
     Check("F4SE resolve FD020001 (list: removed plugin) fails", resolve(0xFD020001, &r), 0);
     setSaveNames(nullptr, 0);
+    // during a load, with the save's plugin list (0x145a73360): plugins that changed type
+    typedef void (*TestSetLoading_t)(bool);
+    TestSetLoading_t setLoading = (TestSetLoading_t)GetProcAddress(dll, "MM_TestSetLoading");
+    *(Coll**)A(0x145a73360) = &older;
+    setLoading(true);
+    r = 0;
+    Check("F4SE resolve light FE002ABC, medium now -> FD000ABC", (resolve(0xFE002ABC, &r), r), 0xFD000ABC);
+    r = 0;
+    Check("F4SE resolve full 05001234, medium now -> FD011234", (resolve(0x05001234, &r), r), 0xFD011234);
+    Check("F4SE resolve light FE001ABC, still light: left to F4SE", resolve(0xFE001ABC, &r), 0);
+    Check("F4SE resolve created FF000801: left to F4SE", resolve(0xFF000801, &r), 0);
+    setSaveNames(changed, 3);
+    r = 0;
+    Check("F4SE resolve (list) FD01F00D, full now -> 0300F00D", (resolve(0xFD01F00D, &r), r), 0x0300F00D);
+    setSaveNames(nullptr, 0);
+    *(Coll**)A(0x145a73360) = &save;
+    r = 0;
+    Check("F4SE resolve (no list) FD00F00D = the save's medium 0 -> FD01F00D", (resolve(0xFD00F00D, &r), r), 0xFD01F00D);
+    setLoading(false);
+    Check("F4SE resolve FE002ABC outside a load: left to F4SE", resolve(0xFE002ABC, &r), 0);
 
     // 7. Mods-menu reload: the array is cleared and rebuilt as [MediumTwo, LightPlugin]; MediumOne is gone
     live->ssize = 0;
