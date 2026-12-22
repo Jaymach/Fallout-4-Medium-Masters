@@ -348,7 +348,8 @@ begin
 			while (cursorLow < $800) and IsReserved(cursorLow) do Inc(cursorLow);
 			if cursorLow >= $800 then begin
 				AddMessage('Error: no free FormIDs left, the plugin has too many records for a medium master (65,535,' +
-					' or 63,488 if it has no master or its header version is below 1.0)');
+					' or 63,488 if it has no master or its header version is below 1.0: set File Header > HEDR > Version to 1.0,' +
+					' save, restart xEdit and run this again)');
 				IsBroken := True; Inc(nErr); Break;
 			end;
 			slot := cursorLow; Inc(cursorLow);
@@ -391,6 +392,7 @@ begin
 		IntToStr(nErr) + ' errors');
 	try
 		Map.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
+		AddMessage('Info: every renumbering is listed in Edit Scripts\' + LogName);
 	except
 		AddMessage('Warning: could not write Edit Scripts\' + LogName + ', the changes follow here instead:');
 		AddMessage(Map.Text);
@@ -398,7 +400,7 @@ begin
 	AddMessage('Info: ' + IntToStr(nKept) + ' kept their lower 4 digits, ' + IntToStr(nSame) + ' already in range, ' +
 		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nOwnIOVR) +
 		' left as they were, ' + IntToStr(nErr) +
-		' errors. Log: Edit Scripts\' + LogName);
+		' errors');
 	if nSCOL > 0 then
 		AddMessage('Warning: ' + IntToStr(nSCOL) + ' static collections (SCOL) got a new FormID. Their meshes are named by it' +
 			' (Meshes\SCOL\' + PluginName + '\CM<FormID>.NIF): rename them as listed in the log.');

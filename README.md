@@ -34,7 +34,8 @@ and apply the script. It:
    voice files keep their names. An INFO that already has an IOVR keeps it
 4. moves records to free IDs first, then gives the keepers their slots, updating overrides and references in all loaded
    plugins
-5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF
+5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF or is
+   missing
 6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
    because FO4Edit doesn't display that flag
 7. logs every renumbered record to `Edit Scripts\MediumMasters.log` (replaced on each run)
@@ -220,7 +221,7 @@ code.
 - **A medium plugin that is light now** drops saved forms with object IDs above FFF: a light plugin has no room for them.
 - **Light and full plugins that became the other** (no medium involved) convert as they do without MediumMasters.
 - **IDs below 0800** can't be given out by the FO4Edit script while the plugin's header version is below 1.0: FO4Edit
-  treats them as the base game's. That leaves 63,488 new records. The script sets version 1.0, so all 65,535 are
-  available the next time the plugin is opened, if it has a master.
+  treats them as the base game's. That leaves 63,488 new records. A plugin with more needs a master and version
+  1.0 first: set File Header > HEDR > Version to 1.0, save, restart FO4Edit and run the script.
 - **The FO4Edit script** only recognises an earlier conversion by the IOVRs it finds. If an INFO was renumbered by
   another tool that didn't set one, its voice file has to be renamed by hand.
