@@ -15,6 +15,14 @@ typedef bool (*TestIsSmall_t)(void*);
 typedef void (*TestCheck_t)();
 typedef void (*TestSetSaveNames_t)(const char* const*, uint32_t);
 
+// Stand-ins for the game's visibility functions (test 16): they record their last call
+struct VisCalls { uint32_t mapId; void* mapObj; void* dynData; void* dynObj; uint32_t cbId; void* cbObj; void* cbCell; };
+static VisCalls g_vis;
+static void FakeUpdateMap(uint32_t id, void* obj) { g_vis.mapId = id; g_vis.mapObj = obj; }
+static void FakeRegisterDynamic(void* data, void* obj) { g_vis.dynData = data; g_vis.dynObj = obj; }
+static void FakeCallbackForID(uint32_t id, void* const* cb) { g_vis.cbId = id; g_vis.cbCell = cb[1]; }
+static void FakeCallbackForObj(void* obj, void* const* cb) { g_vis.cbObj = obj; g_vis.cbCell = cb[1]; }
+
 static const uintptr_t kBase = 0x140000000ULL;
 static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
@@ -130,6 +138,8 @@ int main(int argc, char** argv) {
     const bool esl = argc > 4 && strcmp(argv[4], "esl") == 0;
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
+    const bool landClash = argc > 4 && strcmp(argv[4], "landclash") == 0;
+    if (landClash) { *(uint8_t*)0x1403a1a59 = 0x90; printf("mode: another plugin changed the terrain callback site first\n"); }
     if (visClash) { *(uint8_t*)0x140405a9d = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
     if (geomClash) { *(uint8_t*)0x1405b900d = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
     if (esl) {
@@ -226,6 +236,21 @@ int main(int argc, char** argv) {
     Check("save (list) FD01F00D = MediumOne -> FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
     Check("save (list) FD020001 = removed plugin -> 0", convert(&save, 0xFD020001), 0);
     setSaveNames(nullptr, 0);
+    // plugins that changed type since the save: m1 was light 2 and m2 was full 05 there; two mediums are full/light now
+    Coll older = {};
+    void* olderFiles[6] = {nullptr, nullptr, nullptr, full, nullptr, m2};
+    void* olderSmall[3] = {nullptr, light, m1};
+    older.files = olderFiles; older.fsize = 6; older.small = olderSmall; older.ssize = 3;
+    Check("save: light FE002ABC, medium now -> FD000ABC", convert(&older, 0xFE002ABC), 0xFD000ABC);
+    Check("save: full 05001234, medium now -> FD011234", convert(&older, 0x05001234), 0xFD011234);
+    Check("save: full 05012345, medium now, ID above FFFF -> 0", convert(&older, 0x05012345), 0);
+    Check("save: light FE001ABC, still light -> FE000ABC", convert(&older, 0xFE001ABC), 0xFE000ABC);
+    const char* changed[] = {"MediumOne.esp", "FullPlugin.esp", "LightPlugin.esp"};
+    setSaveNames(changed, 3);
+    Check("save (list) FD01F00D, full now -> 0300F00D", convert(&older, 0xFD01F00D), 0x0300F00D);
+    Check("save (list) FD020ABC, light now -> FE000ABC", convert(&older, 0xFD020ABC), 0xFE000ABC);
+    Check("save (list) FD02F00D, light now, no such ID -> 0", convert(&older, 0xFD02F00D), 0);
+    setSaveNames(nullptr, 0);
 
     // 4. Cell block keys (0x1403ae720, 0x1403ae7b0): (own ID % 10) and (own ID % 100 / 10)
     struct FakeSources { void** files; int32_t count; };
@@ -260,11 +285,56 @@ int main(int argc, char** argv) {
     Check("F4SE resolve FD00F00D (list: MediumTwo) -> FD01F00D", (resolve(0xFD00F00D, &r), r), 0xFD01F00D);
     Check("F4SE resolve FD020001 (list: removed plugin) fails", resolve(0xFD020001, &r), 0);
     setSaveNames(nullptr, 0);
+    // during a load, with the save's plugin list (0x145a73360): plugins that changed type
+    typedef void (*TestSetLoading_t)(bool);
+    TestSetLoading_t setLoading = (TestSetLoading_t)GetProcAddress(dll, "MM_TestSetLoading");
+    *(Coll**)A(0x145a73360) = &older;
+    setLoading(true);
+    r = 0;
+    Check("F4SE resolve light FE002ABC, medium now -> FD000ABC", (resolve(0xFE002ABC, &r), r), 0xFD000ABC);
+    r = 0;
+    Check("F4SE resolve full 05001234, medium now -> FD011234", (resolve(0x05001234, &r), r), 0xFD011234);
+    // Left to F4SE: no answer, and not counted as a medium ID that was dropped
+    typedef void (*TestCounts_t)(long*, long*);
+    TestCounts_t counts = (TestCounts_t)GetProcAddress(dll, "MM_TestF4SECounts");
+    auto leftToF4SE = [&](uint32_t id) {
+        long a, b, c, d;
+        counts(&a, &b);
+        bool answered = resolve(id, &r);
+        counts(&c, &d);
+        return !answered && a == c && b == d;
+    };
+    auto dropped = [&](uint32_t id) {
+        long a, b, c, d;
+        counts(&a, &b);
+        bool answered = resolve(id, &r);
+        counts(&c, &d);
+        return !answered && a == c && d == b + 1;
+    };
+    Check("F4SE resolve light FE001ABC, still light: left to F4SE", leftToF4SE(0xFE001ABC), 1);
+    Check("F4SE resolve full 0300F00D, still full: left to F4SE", leftToF4SE(0x0300F00D), 1);
+    Check("F4SE resolve created FF000801: left to F4SE", leftToF4SE(0xFF000801), 1);
+    Check("F4SE resolve full 05012345, medium now, ID above FFFF: dropped", dropped(0x05012345), 1);
+    typedef bool (*TestHandle_t)(uint64_t, uint64_t*);
+    TestHandle_t handleOf = (TestHandle_t)GetProcAddress(dll, "MM_TestResolveHandle");
+    uint64_t h = 0;
+    Check("F4SE handle 00012345:FE002ABC, medium now", (handleOf(0x00012345FE002ABCULL, &h), h), 0x00012345FD000ABCULL);
+    h = 7;
+    Check("F4SE handle 00012345:05012345: no answer", handleOf(0x0001234505012345ULL, &h) || h != 7, 0);
+    setSaveNames(changed, 3);
+    r = 0;
+    Check("F4SE resolve (list) FD01F00D, full now -> 0300F00D", (resolve(0xFD01F00D, &r), r), 0x0300F00D);
+    setSaveNames(nullptr, 0);
+    *(Coll**)A(0x145a73360) = &save;
+    r = 0;
+    Check("F4SE resolve (no list) FD00F00D = the save's medium 0 -> FD01F00D", (resolve(0xFD00F00D, &r), r), 0xFD01F00D);
+    setLoading(false);
+    Check("F4SE resolve FE002ABC outside a load: left to F4SE", leftToF4SE(0xFE002ABC), 1);
 
     // 7. Mods-menu reload: the array is cleared and rebuilt as [MediumTwo, LightPlugin]; MediumOne is gone
     live->ssize = 0;
     uint32_t probe = 0x01000001;
-    adjust(full, &probe);   // the table follows the empty array
+    adjust(full, &probe);
     *(uint16_t*)(m2->b + 0x372) = 0;
     *(uint16_t*)(light->b + 0x372) = 1;
     m1->b[0x370] = 0xFF;
@@ -282,6 +352,12 @@ int main(int argc, char** argv) {
     *(uint16_t*)(light->b + 0x372) = 0; *(uint16_t*)(m2->b + 0x372) = 1;
     live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); live->ssize = 2;
     { uint32_t id = 0x0100F00D; adjust(m2, &id); Check("reorder in place: MediumTwo still medium 00 -> FD00F00D", id, 0xFD00F00D); }
+    // same array and size again, no medium in it any more: the old table must not answer
+    FakeFile* light2 = MakeFile("LightTwo.esp", 0x200, 0xFE, 1);
+    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(light2); smalls[1] = light2; live->ssize = 2;
+    Check("reload without mediums: lookup FD00F00D -> none", (uintptr_t)collLookup(live, 0xFD00F00D), 0);
+    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); smalls[1] = m2; live->ssize = 2;
+    Check("reload with MediumTwo back: lookup FD00F00D", (uintptr_t)collLookup(live, 0xFD00F00D), (uintptr_t)m2);
 
     // 8. Medium flag on a plugin whose header has used IDs above FFFF: loads as a full plugin, flag dropped
     FakeFile* accidental = MakeFile("OldBigPlugin.esp", 0x400, 0xFF, 0);
@@ -403,6 +479,22 @@ int main(int argc, char** argv) {
         Check("F4SE counters: removed-plugin ID counted as dropped", drop > 0, 1);
     }
 
+    // F4SE's messages start and end a load (2 PreLoadGame, 3 PostLoadGame, 8 NewGame). They reset the counters above
+    typedef void (*TestMessage_t)(uint32_t, void*);
+    TestMessage_t message = (TestMessage_t)GetProcAddress(dll, "MM_TestMessage");
+    *(Coll**)A(0x145a73360) = &older;
+    setSaveNames(changed, 3);
+    message(2, nullptr);
+    r = 0;
+    Check("messages: PreLoadGame starts a load", (resolve(0x05001234, &r), r), 0xFD001234);
+    Check("messages: PreLoadGame without a name drops the last save's list", convert(&older, 0xFD01F00D), 0);
+    message(3, nullptr);
+    Check("messages: PostLoadGame ends the load", leftToF4SE(0x05001234), 1);
+    message(2, nullptr);
+    message(8, nullptr);
+    Check("messages: NewGame ends a load that never finished", leftToF4SE(0x05001234), 1);
+    setSaveNames(nullptr, 0);
+
     // 16. Previs object map: the 10 form-ID call sites of UpdateIDto3DMap (0x142809160) skip FD IDs
     {
         static const uint64_t sites[10] = {0x14039cf37, 0x14039cf69, 0x1403a1a3b, 0x1403a205e, 0x1404017fa,
@@ -418,8 +510,12 @@ int main(int argc, char** argv) {
         } else {
             void* cave = CallTarget(sites[0]);
             bool same = true;
-            for (uint64_t va : sites) same &= CallTarget(va) == cave && (uintptr_t)cave != 0x142809160;
-            Check("previs map: all 10 sites go to the FD filter", same, 1);
+            for (uint64_t va : sites)
+                if (va != 0x1403a1a3b) same &= CallTarget(va) == cave && (uintptr_t)cave != 0x142809160;
+            Check("previs map: the 9 sites other than Attach3D go to the FD filter", same, 1);
+            Check(landClash ? "previs map clash: Attach3D goes to the FD filter too" : "previs map: Attach3D goes to the terrain hook",
+                  CallTarget(0x1403a1a3b) == cave, landClash);
+            Check("previs map: Attach3D's site is not left as shipped", (uintptr_t)CallTarget(0x1403a1a3b) != 0x142809160, 1);
             Check("previs map: water-remove site is still a tail jump", *(uint8_t*)0x140410b64, 0xE9);
             Check("previs map: the other 9 are still calls", *(uint8_t*)0x1404017fa == 0xE8 && *(uint8_t*)0x14039cf37 == 0xE8, 1);
             // stand-in for UpdateIDto3DMap: mov eax, 12345678h; ret
@@ -440,7 +536,106 @@ int main(int argc, char** argv) {
             Check("previs map: created FF000ABC registered", vis(0xFF000ABC, nullptr), 0x12345678);
             Check("previs map: counter unchanged by others", cnt() - c0, 2);
             memcpy((void*)0x142809160, keep6, 6);
+            if (landClash) Check("terrain clash: changed site left as found", *(uint8_t*)0x1403a1a59, 0x90);
+            else {
+                // Run the game's own code in TESObjectLAND::Attach3D, 1403A1984 to 1403A1A5E, on a fake LAND, with the
+                // four visibility functions replaced by stand-ins
+                static const uint64_t fns[4] = {0x142809160, 0x1427af460, 0x142809310, 0x142809720};
+                void* fakes[4] = {(void*)&FakeUpdateMap, (void*)&FakeRegisterDynamic, (void*)&FakeCallbackForID, (void*)&FakeCallbackForObj};
+                uint8_t keep[5][14];
+                for (int i = 0; i < 4; i++) { memcpy(keep[i], (void*)fns[i], 14); AbsJmpAt((uint8_t*)fns[i], fakes[i]); }
+                static const uint8_t in[] = {0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57,   // push all
+                    0x48,0x81,0xEC,0x08,0x02,0,0, 0x48,0x8D,0xAC,0x24,0,1,0,0, 0x48,0x89,0xCE,   // sub rsp, 208h; lea rbp, [rsp+100h]; mov rsi, rcx
+                    0x48,0xB8, 0x84,0x19,0x3A,0x40,0x01,0,0,0, 0xFF,0xE0};                       // mov rax, 1403A1984h; jmp rax
+                static const uint8_t out[] = {0x48,0x81,0xC4,0x08,0x02,0,0, 0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3};
+                memcpy(g_thunks + 0x200, in, sizeof(in));
+                memcpy(g_thunks + 0x280, out, sizeof(out));
+                memcpy(keep[4], (void*)0x1403a1a5e, 14);
+                AbsJmpAt((uint8_t*)0x1403a1a5e, g_thunks + 0x280);
+                uint8_t* visData = (uint8_t*)calloc(1, 64);
+                void* keepData = *(void**)0x1458d0aa8;
+                *(void**)0x1458d0aa8 = visData;
+                uint8_t* landNode = (uint8_t*)calloc(1, 0x200);
+                void* children[4] = {nullptr, nullptr, landNode, nullptr};
+                uint8_t* node = (uint8_t*)calloc(1, 0x200);          // the cell's 3D: child 2 is the land node
+                *(void***)(node + 0x128) = children;
+                *(uint16_t*)(node + 0x132) = 4;
+                uint8_t* loaded = (uint8_t*)calloc(1, 0x300);
+                *(void**)(loaded + 0x1c0) = node;
+                uint8_t* fakeCell = (uint8_t*)calloc(1, 0x200);
+                *(void**)(fakeCell + 0xd0) = loaded;
+                fakeCell[0x44] = 3;                                  // loaded, not attached: the usual state here
+                uint8_t* land = (uint8_t*)calloc(1, 0x100);
+                *(void**)(land + 0x30) = fakeCell;
+                typedef void (*Attach_t)(void*);
+                Attach_t attach = (Attach_t)(g_thunks + 0x200);
+                typedef long (*Cnt2_t)();
+                Cnt2_t landCnt = (Cnt2_t)GetProcAddress(dll, "MM_TestLandDynamic");
+                auto run = [&](uint32_t landId, uint32_t cellId, uint32_t landFlags) {
+                    memset(&g_vis, 0, sizeof(g_vis));
+                    *(uint32_t*)(land + 0x14) = landId; *(uint32_t*)(fakeCell + 0x14) = cellId; *(uint32_t*)(land + 0x28) = landFlags;
+                    attach(land);
+                };
+                run(0xFD010802, 0xFD010801, 0);
+                Check("terrain: medium LAND is registered as dynamic", g_vis.dynObj == landNode && g_vis.dynData == visData, 1);
+                Check("terrain: medium LAND is kept out of the map", g_vis.mapId, 0);
+                Check("terrain: medium LAND's callback is keyed by its node", g_vis.cbObj == landNode && g_vis.cbCell == fakeCell && g_vis.cbId == 0, 1);
+                run(0xFF000900, 0xFD010801, 0x400);                  // no LAND record: the cell's ID is used
+                Check("terrain: LAND under a medium cell's ID is registered as dynamic", g_vis.dynObj == landNode && g_vis.cbObj == landNode, 1);
+                Check("terrain: counter +2", landCnt(), 2);
+                run(0x2A000802, 0x2A000801, 0);
+                Check("terrain: full LAND goes in the map as before", g_vis.mapId == 0x2A000802 && g_vis.mapObj == landNode && !g_vis.dynObj, 1);
+                Check("terrain: full LAND's callback is keyed by its ID", g_vis.cbId == 0x2A000802 && g_vis.cbCell == fakeCell && !g_vis.cbObj, 1);
+                run(0xFE012802, 0xFE012801, 0);
+                Check("terrain: light LAND goes in the map as before", g_vis.mapId == 0xFE012802 && g_vis.cbId == 0xFE012802 && !g_vis.dynObj, 1);
+                *(uint16_t*)(node + 0x132) = 0;                      // no land node
+                run(0xFD010802, 0xFD010801, 0);
+                Check("terrain: medium LAND without a node: nothing registered", !g_vis.dynObj && !g_vis.cbObj && !g_vis.cbId, 1);
+                *(void**)0x1458d0aa8 = keepData;
+                memcpy((void*)0x1403a1a5e, keep[4], 14);
+                for (int i = 0; i < 4; i++) memcpy((void*)fns[i], keep[i], 14);
+            }
         }
+    }
+
+    // 18. Save companion file (<save>.fos.mm); the live medium list is [MediumTwo.esm]
+    {
+        typedef void (*Str_t)(const char*);
+        typedef int (*Read_t)(const char*);
+        Str_t setDir = (Str_t)GetProcAddress(dll, "MM_TestSetMyGamesDir");
+        Str_t writeList = (Str_t)GetProcAddress(dll, "MM_TestWriteSaveList");
+        Read_t readList = (Read_t)GetProcAddress(dll, "MM_TestReadSaveList");
+        std::string dir = std::string(argv[3]) + "\\";
+        CreateDirectoryA((dir + "Saves").c_str(), NULL);
+        setDir(dir.c_str());
+        std::string file = dir + "Saves\\Test.fos.mm", temp = file + ".tmp";
+        auto put = [&](const char* text) { FILE* w = fopen(file.c_str(), "wb"); fputs(text, w); fclose(w); };
+        auto exists = [](const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+        DeleteFileA(file.c_str());
+        Check("save list: no file", readList("Test"), (uint64_t)-1);
+        writeList("Test");
+        Check("save list: written and read back, 1 name", readList("Test"), 1);
+        Check("save list: FD00F00D -> MediumTwo, FD00F00D", convert(&save, 0xFD00F00D), 0xFD00F00D);
+        Check("save list: no temporary file left", exists(temp), 0);
+        put("MediumMasters 2 2\nMediumOne.esp\nMediumTwo.esm\nend\n");
+        Check("save list: complete list of 2", readList("Test"), 2);
+        Check("save list: FD01F00D -> MediumTwo by name, now FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
+        put("MediumMasters 2 2\nMediumTwo.esm\n");
+        Check("save list: cut after a line -> not used", readList("Test"), (uint64_t)-1);
+        put("MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\n");
+        Check("save list: no end line -> not used", readList("Test"), (uint64_t)-1);
+        put("");
+        Check("save list: empty file -> not used", readList("Test"), (uint64_t)-1);
+        put("MediumTwo.esm\r\nMediumOne.esp\r\n");
+        Check("save list: beta 1 format still read", readList("Test"), 2);
+        put("MediumTwo.esm\r\nMediumOn");
+        Check("save list: beta 1 format, cut -> not used", readList("Test"), (uint64_t)-1);
+        CreateDirectoryA(temp.c_str(), NULL);   // makes the write fail
+        put("MediumOne.esp\r\n");
+        writeList("Test");
+        Check("save list: failed write removes the older list", exists(file), 0);
+        RemoveDirectoryA(temp.c_str());
+        setSaveNames(nullptr, 0);
     }
 
     // 17. Integrity check: overwrite one patched byte

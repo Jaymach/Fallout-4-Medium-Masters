@@ -1,0 +1,4 @@
+# Shell scripts must keep LF: a checkout with core.autocrlf would break them under sh
+*.sh text eol=lf
+*.esp binary
+*.zip binary

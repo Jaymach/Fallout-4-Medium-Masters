@@ -15,7 +15,9 @@
 //   - the 9 places that mask a form ID down to the file's own object ID use 0xFFFF for medium files
 //   - the 7 places that go from a form ID back to its file understand FD (4 whole functions, 3 inlined copies)
 //   - saves: a small companion file (<save>.fos.mm) records the medium files in index order, so a save's FD IDs
-//     map by plugin name when the medium load order changes
+//     map by plugin name when the medium load order changes. IDs of plugins that were full or light in the save and
+//     are medium now (or the other way round) keep their object ID in the plugin's new range
+//   - F4SE's ResolveFormId and ResolveHandle, for co-save data, map the same way
 // Every patch site is compared byte for byte with the 1.10.163 executable first. If any of the 22 core sites differs,
 // nothing is patched; the FaceGeom name site and the deferred groups are checked on their own and skip only themselves.
 //
@@ -27,6 +29,8 @@
 //   - a medium plugin's .cdx gets FD | medium index, and its keys the medium index in bits 48-55
 //   - the previs object map (UpdateIDto3DMap) never gets medium form IDs: the engine keys precombined meshes there as
 //     FD000000 | grid | index, so medium IDs would collide with them
+//   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
+//     worldspace with previs would never draw it
 // Everything that isn't a medium (FD) form ID goes to the original code, or to ESLTerrainFix's code where it patched
 // first. These sites are patched when F4SE reports all plugins loaded, so the DLL load order doesn't matter.
 // Settings: MediumMasters.ini next to the DLL, [Fixes] bTerrain=1, bPrecombinesPrevis=1 (0 turns a group off).
@@ -153,7 +157,7 @@ static void Log(const char* fmt, ...) {
 // ---------------------------------------------------------------------------------------------------------------
 // Medium file tables. They are derived from the engine's light array (TESDataHandler +0xfd8) and nothing else: the
 // medium index of a file is its place among the medium-flagged files in that array, in array order. The table is
-// rebuilt whenever the array changes (it does on Main::PerformGameReset, when mods change from the in-game Mods
+// rebuilt after every add to the array (also on Main::PerformGameReset, when mods change from the in-game Mods
 // menu), into a new table that then replaces the old one, so threads reading the old one never see a half-built one.
 // A file's position in the array is its small index (0x372), which the engine also copies to its per-thread clones.
 
@@ -163,13 +167,14 @@ static const uint32_t kMaxSmall = 4096;
 struct MediumTable {
     TESFile** smallData;   // the array it was built from
     uint32_t smallSize;
+    LONG adds;             // s_adds when it was built
     uint32_t count;
     TESFile* medium[kMaxMedium];
     uint16_t posToMedium[kMaxSmall];
 };
 static MediumTable s_emptyTable;
 static MediumTable* volatile s_table = &s_emptyTable;
-static volatile LONG s_dirty = 1;
+static volatile LONG s_adds = 1;   // plugins added to the live arrays so far; a table built at another count is out of date
 static SRWLOCK s_rebuildLock = SRWLOCK_INIT;
 static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patched the precombine mesh-name mask
 static bool s_warnedFullSlots = false;
@@ -207,20 +212,20 @@ static MediumTable* Table() {
     MediumTable* t = s_table;
     TESFile** data = coll ? coll->smallFiles : nullptr;
     uint32_t size = coll ? coll->smallSize : 0;
-    if (!s_dirty && t->smallData == data && t->smallSize == size) return t;
+    if (t->adds == s_adds && t->smallData == data && t->smallSize == size) return t;
     AcquireSRWLockExclusive(&s_rebuildLock);
     t = s_table;
-    if (s_dirty || t->smallData != data || t->smallSize != size) {
+    if (t->adds != s_adds || t->smallData != data || t->smallSize != size) {
         // A new table each time; the old one is kept (a few KB per data reload), as other threads may still read it
         MediumTable* next = (MediumTable*)VirtualAlloc(NULL, sizeof(MediumTable), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!next) {
             ReleaseSRWLockExclusive(&s_rebuildLock);
             return t;
         }
+        next->adds = InterlockedCompareExchange(&s_adds, 0, 0);   // read before the build: an add during it leaves the table out of date
         BuildTable(next, coll);
         MemoryBarrier();
         s_table = next;
-        InterlockedExchange(&s_dirty, 0);
         t = next;
     }
     ReleaseSRWLockExclusive(&s_rebuildLock);
@@ -335,31 +340,57 @@ static TESFile* __cdecl Hook_ConstructFormsGetFile(void* self, uint32_t formID) 
     return Hook_LiveLookup(formID);
 }
 
-static TESFile* LiveMediumByName(const std::string& name) {
+// A loaded plugin of that name, whatever type it has now. Mediums first: they are the usual answer.
+static TESFile* LiveFileByName(const std::string& name) {
     MediumTable* t = Table();
     for (uint32_t i = 0; i < t->count; i++)
         if (t->medium[i] && _stricmp(FileName(t->medium[i]), name.c_str()) == 0) return t->medium[i];
+    TESFileCollection* coll = LiveCollection();
+    if (!coll) return nullptr;
+    for (uint32_t i = 0; i < coll->filesSize; i++)
+        if (coll->files[i] && _stricmp(FileName(coll->files[i]), name.c_str()) == 0) return coll->files[i];
+    for (uint32_t i = 0; i < coll->smallSize; i++)
+        if (coll->smallFiles[i] && _stricmp(FileName(coll->smallFiles[i]), name.c_str()) == 0) return coll->smallFiles[i];
     return nullptr;
+}
+
+// A form ID from a save, whose file is now `file`, in the current load order. The plugin may have changed type since
+// the save, so the load-order digits of the old type (FEmmm, FDmm) must not end up in the object ID. 0 if the ID can't
+// exist in the file any more.
+static uint32_t SavedIDToLive(TESFile* file, uint32_t formID, bool wasMedium) {
+    uint32_t id = formID & 0xFFFFFF;
+    if (wasMedium) {
+        id &= 0xFFFF;
+        if ((FileFlags(file) & kFlag_Light) && id > 0xFFF) return 0;   // now light: no room for it
+    } else if (IsActiveMedium(file, nullptr)) {
+        if ((formID >> 24) == 0xFE) id &= 0xFFF;
+        else if (id > 0xFFFF) return 0;   // was full: the record was renumbered, and cutting the ID would give another one
+    }
+    Hook_AdjustFormIDFileIndex(file, &id);
+    return id;
 }
 
 // Save load: a form ID in the save's load order -> the current load order (0x140cde410). 0 if its file is gone.
 static uint32_t __cdecl Hook_SaveConvertFormID(TESFileCollection* saveColl, uint32_t formID) {
     TESFile* file = nullptr;
+    bool wasMedium = false;
     if ((formID >> 24) == 0xFD && s_haveSaveMediumNames) {
         uint32_t m = (formID >> 16) & 0xFF;
-        if (m < s_saveMediumNames.size()) file = LiveMediumByName(s_saveMediumNames[m]);
+        if (m < s_saveMediumNames.size()) file = LiveFileByName(s_saveMediumNames[m]);
+        wasMedium = true;
     } else {
         file = Hook_CollectionLookup(saveColl, formID);
+        wasMedium = (formID >> 24) == 0xFD && CollectionHasMedium(saveColl);
     }
-    if (!file) return 0;
-    uint32_t id = formID;
-    Hook_AdjustFormIDFileIndex(file, &id);
-    return id;
+    return file ? SavedIDToLive(file, formID, wasMedium) : 0;
 }
 
 // Replaces the GetSmallFile call where a file is put in the full or light array (4 sites): medium files go in the
 // light array. The medium table is rebuilt from that array afterwards.
 static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
+    // Every add, not only medium ones: a reload can refill the array at the same address and size with the medium
+    // files at other positions
+    InterlockedIncrement(&s_adds);
     uint32_t flags = FileFlags(file);
     if (flags & kFlag_Light) return true;
     TESFileCollection* coll = LiveCollection();
@@ -386,7 +417,6 @@ static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
             Log("ERROR: light/medium array full; %s loads as a full plugin", FileName(file));
             return false;
         }
-        InterlockedExchange(&s_dirty, 1);
         Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", mediums, FileName(file), mediums, mediums);
         return true;
     }
@@ -405,7 +435,7 @@ static uint8_t __cdecl Hook_CompileIndexForIDs(TESFile* file) {
     return FileCompileIndex(file);
 }
 
-// The 8 places that mask a form ID to the file's own object ID: 0xFFF light, 0xFFFF medium, 0xFFFFFF full.
+// The 9 places that mask a form ID to the file's own object ID: 0xFFF light, 0xFFFF medium, 0xFFFFFF full.
 static uint32_t __cdecl Hook_LocalIDMask(TESFile* file) {
     if (!file) return 0xFFFFFF;
     if (FileFlags(file) & kFlag_Light) return 0xFFF;
@@ -505,34 +535,85 @@ static uint32_t __cdecl Hook_CdxIndex(TESFile* file) {
     return FileCompileIndex(file);
 }
 
-// F4SE's ResolveFormId (co-save data of other F4SE plugins) knows only FE: medium form IDs go through this first
+// F4SE's ResolveFormId (co-save data of other F4SE plugins) knows only full and light plugins: medium ones go first
 typedef bool (*ResolveFormId_t)(uint32_t formId, uint32_t* formIdOut);
 static ResolveFormId_t s_f4seResolveFormId = nullptr;
 
-static volatile LONG s_f4seMediumResolved = 0, s_f4seMediumDropped = 0;   // FD IDs F4SE asked about during one load
-static volatile LONG* s_visSkipped = nullptr;   // count of FD registrations kept out of the previs object map (in the cave)   // FD IDs F4SE asked about during one load
+static volatile LONG s_f4seMediumResolved = 0, s_f4seMediumDropped = 0;   // medium IDs F4SE asked about during one load
+static volatile LONG* s_visSkipped = nullptr;   // count of FD registrations kept out of the previs object map (in the cave)
+static volatile LONG s_landDynamic = 0;         // medium LAND registered as a dynamic object
+static bool s_loadingSave = false;              // between F4SE's PreLoadGame and PostLoadGame messages
+
+// The plugin list of the save being loaded (BGSSaveLoadGame starts with it; LoadPluginList, 0x140cdf6d0, fills it
+// before any form ID or co-save is read). Null outside a load: its file pointers may be out of date.
+static TESFileCollection* SaveCollection() {
+    return s_loadingSave ? *(TESFileCollection**)Addr(0x145a73360) : nullptr;
+}
+
+// Co-save form IDs that were medium in the save, or whose plugin is medium now. False: not one of those, F4SE's own
+// function handles it. (For a plugin that is medium now, F4SE would answer FE000xxx, another plugin's ID: it reads the
+// compile index FE as a full slot.) *idOut is 0 when the plugin is gone.
+static bool ResolveSavedMedium(uint32_t formId, uint32_t* idOut) {
+    uint32_t top = formId >> 24;
+    if (top == 0xFF) return false;
+    TESFileCollection* save = SaveCollection();
+    if (top == 0xFD && (s_haveSaveMediumNames || (save && CollectionHasMedium(save)))) {
+        *idOut = Hook_SaveConvertFormID(save, formId);
+    } else if (top == 0xFD && !save && Table()->count != 0) {
+        MediumTable* t = Table();
+        uint32_t m = (formId >> 16) & 0xFF;
+        *idOut = m < t->count ? SavedIDToLive(t->medium[m], formId, true) : 0;
+    } else {
+        TESFile* file = save ? Hook_CollectionLookup(save, formId) : nullptr;
+        if (!file || !IsActiveMedium(file, nullptr)) return false;
+        *idOut = SavedIDToLive(file, formId, false);
+    }
+    InterlockedIncrement(*idOut ? &s_f4seMediumResolved : &s_f4seMediumDropped);
+    return true;
+}
 
 static bool Hook_F4SEResolveFormId(uint32_t formId, uint32_t* formIdOut) {
-    if ((formId >> 24) == 0xFD && Table()->count != 0) {
-        uint32_t m = (formId >> 16) & 0xFF;
-        TESFile* file = nullptr;
-        if (s_haveSaveMediumNames) {
-            if (m < s_saveMediumNames.size()) file = LiveMediumByName(s_saveMediumNames[m]);
-        } else {
-            MediumTable* t = Table();
-            file = m < t->count ? t->medium[m] : nullptr;
-        }
-        if (!file) {
-            InterlockedIncrement(&s_f4seMediumDropped);
-            return false;
-        }
-        uint32_t id = formId;
-        Hook_AdjustFormIDFileIndex(file, &id);
-        *formIdOut = id;
-        InterlockedIncrement(&s_f4seMediumResolved);
-        return true;
+    uint32_t id = 0;
+    if (ResolveSavedMedium(formId, &id)) {
+        if (id) *formIdOut = id;
+        return id != 0;
     }
     return s_f4seResolveFormId ? s_f4seResolveFormId(formId, formIdOut) : false;
+}
+
+// Terrain in cells with previs (TESObjectLAND::Attach3D, 0x1403a18f0). While previs is active the game draws only what
+// it finds by form ID in the previs object map, and what is on its list of dynamic objects. Medium LAND can't be in the
+// map (see the previs map patch), so it goes on the list, the way the game treats LAND made at run time: its node is
+// registered as a dynamic object, and its visibility callback, which turns the cell's grass on and off, is keyed by the
+// node. TESObjectLAND::Detach3D always takes back both kinds of registration. Calling this for a cell that is loaded
+// but not attached is safe: TESObjectLAND::UpdateCullState hides the terrain until the cell is attached.
+struct VisCallback {
+    void* fn;
+    void* cell;
+};
+typedef void (*UpdateIDto3DMap_t)(uint32_t id, void* obj);
+typedef void (*AddCallbackForID_t)(uint32_t id, const VisCallback* cb);
+typedef void (*AddCallbackForObj_t)(void* obj, const VisCallback* cb);
+typedef void (*RegisterDynamicObject_t)(void* visibilityData, void* obj);
+typedef void* (*GetChildNode_t)(void* cell, uint32_t child);
+
+static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
+    if ((id >> 24) != 0xFD) {
+        ((UpdateIDto3DMap_t)Addr(0x142809160))(id, landNode);
+        return;
+    }
+    if (!landNode) return;
+    ((RegisterDynamicObject_t)Addr(0x1427af460))(*(void**)Addr(0x1458d0aa8), landNode);
+    InterlockedIncrement(&s_landDynamic);
+}
+
+static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
+    if ((id >> 24) != 0xFD) {
+        ((AddCallbackForID_t)Addr(0x142809310))(id, cb);
+        return;
+    }
+    void* landNode = cb->cell ? ((GetChildNode_t)Addr(0x140109d10))(cb->cell, 2) : nullptr;
+    if (landNode) ((AddCallbackForObj_t)Addr(0x142809720))(landNode, cb);
 }
 
 typedef bool (*ResolveHandle_t)(uint64_t handle, uint64_t* handleOut);
@@ -540,17 +621,18 @@ static ResolveHandle_t s_f4seResolveHandle = nullptr;
 
 // F4SE's ResolveHandle (object handles in co-saves: the form ID is the low 32 bits)
 static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
-    if (((handle >> 24) & 0xFF) == 0xFD && Table()->count != 0) {
-        uint32_t id = 0;
-        if (!Hook_F4SEResolveFormId((uint32_t)handle, &id)) return false;
-        *handleOut = (handle & 0xFFFFFFFF00000000ULL) | id;
-        return true;
+    uint32_t id = 0;
+    if (ResolveSavedMedium((uint32_t)handle, &id)) {
+        if (id) *handleOut = (handle & 0xFFFFFFFF00000000ULL) | id;
+        return id != 0;
     }
     return s_f4seResolveHandle ? s_f4seResolveHandle(handle, handleOut) : false;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Save companion file: <save>.fos.mm, one medium plugin name per line in medium index order
+// Save companion file: <save>.fos.mm, the save's medium plugins in medium index order. Lines: "MediumMasters 2 <count>",
+// one plugin name each, "end". A file that is cut short is not used: a wrong order would give every FD form ID in the save
+// to the wrong plugin. Format 1 (beta 1) has only the names, so a cut between two lines can't be recognised there.
 
 static std::string SavePath(const char* saveName) {
     std::string local = "Saves\\";
@@ -574,28 +656,79 @@ static void WriteSaveMediumList(const char* saveName) {
         DeleteFileA(path.c_str());
         return;
     }
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) {
-        Log("could not write %s", path.c_str());
-        return;
+    // Written under another name and then moved into place, so a crash or a full disk can't leave half a list
+    std::string temp = path + ".tmp";
+    FILE* f = fopen(temp.c_str(), "w");
+    bool ok = f != nullptr;
+    if (f) {
+        ok = fprintf(f, "MediumMasters 2 %u\n", t->count) > 0;
+        for (uint32_t i = 0; i < t->count; i++) ok = fprintf(f, "%s\n", FileName(t->medium[i])) > 0 && ok;
+        ok = fputs("end\n", f) >= 0 && ok;
+        ok = fclose(f) == 0 && ok;
     }
-    for (uint32_t i = 0; i < t->count; i++) fprintf(f, "%s\n", t->medium[i] ? FileName(t->medium[i]) : "");
-    fclose(f);
+    if (ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+    Log("ERROR: could not write %s: the save does not record its medium plugins; keep them in this order until the next "
+        "save", path.c_str());
+    DeleteFileA(temp.c_str());
+    // an older save's list under this name would be worse than none
+    if (!DeleteFileA(path.c_str()) && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        Log("ERROR: the old %s could not be deleted either: delete it before loading this save", path.c_str());
+}
+
+static bool IsPluginName(const std::string& s) {
+    if (s.size() < 5) return false;
+    const char* ext = s.c_str() + s.size() - 4;
+    return _stricmp(ext, ".esp") == 0 || _stricmp(ext, ".esm") == 0 || _stricmp(ext, ".esl") == 0;
+}
+
+// The names in a companion file's text; false if it is not a complete list
+static bool ParseSaveMediumList(const std::string& text, std::vector<std::string>* names) {
+    std::vector<std::string> lines;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) return false;   // every line is ended when it is written
+        std::string line = text.substr(at, end - at);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        at = end + 1;
+    }
+    if (lines.empty()) return false;
+    static const char kHeader[] = "MediumMasters 2 ";
+    if (lines[0].compare(0, sizeof(kHeader) - 1, kHeader) == 0) {
+        size_t count = strtoul(lines[0].c_str() + sizeof(kHeader) - 1, nullptr, 10);
+        if (lines.size() != count + 2 || lines.back() != "end") return false;
+        lines.erase(lines.begin());
+        lines.pop_back();
+    }
+    if (lines.empty() || lines.size() > kMaxMedium) return false;
+    for (const std::string& line : lines)
+        if (!IsPluginName(line)) return false;
+    names->swap(lines);
+    return true;
 }
 
 static void ReadSaveMediumList(const char* saveName) {
     s_saveMediumNames.clear();
     s_haveSaveMediumNames = false;
     std::string path = SavePath(saveName);
-    FILE* f = fopen(path.c_str(), "r");
-    if (!f) return;   // no medium plugins in that save, or saved before this plugin: the save's own order is used
-    char line[MAX_PATH + 4];
-    while (fgets(line, sizeof(line), f)) {
-        size_t n = strlen(line);
-        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        s_saveMediumNames.push_back(line);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) {
+        // No medium plugins in that save, or its companion file was not kept: the save's own plugin order is used
+        if (Table()->count != 0)
+            Log("save %s: no list of medium plugins (%s); using the save's own plugin order", saveName, path.c_str());
+        return;
     }
+    std::string text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+    bool readOk = ferror(f) == 0;
     fclose(f);
+    if (!readOk || !ParseSaveMediumList(text, &s_saveMediumNames)) {
+        Log("ERROR: save %s: %s is incomplete and is not used; using the save's own plugin order", saveName, path.c_str());
+        return;
+    }
     s_haveSaveMediumNames = true;
     Log("save %s: %u medium plugins recorded", saveName, (unsigned)s_saveMediumNames.size());
 }
@@ -608,18 +741,24 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
     case F4SEMessagingInterface::kMessage_PreLoadGame:
         InterlockedExchange(&s_f4seMediumResolved, 0);
         InterlockedExchange(&s_f4seMediumDropped, 0);
+        s_loadingSave = true;
+        s_saveMediumNames.clear();
+        s_haveSaveMediumNames = false;
         if (msg->data) ReadSaveMediumList((const char*)msg->data);
         break;
     case F4SEMessagingInterface::kMessage_PostLoadGame:
         if (s_visSkipped)
-            Log("previs map: %ld medium registrations kept out so far this session", *s_visSkipped);
+            Log("previs map: %ld medium registrations kept out so far this session, %ld medium terrain cells drawn as dynamic",
+                *s_visSkipped, s_landDynamic);
         if (s_f4seMediumResolved || s_f4seMediumDropped)
-            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded as medium)",
+            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded, or no room for the ID in its new type)",
                 s_f4seMediumResolved, s_f4seMediumDropped);
+        s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
         break;
     case F4SEMessagingInterface::kMessage_NewGame:
+        s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
         break;
@@ -982,7 +1121,7 @@ static void ApplyDeferred() {
     // reference or LAND registered under its FDmmyyyy form ID can overwrite or remove a precombine's entry. The 10 call
     // sites that pass a real form ID skip FD IDs; the 4 precombine sites are untouched. The previs culling loops never
     // build FDmmyyyy anyway, so medium plugins' own loose references were never culled by previs: nothing is lost.
-    // LAND visibility callbacks (Add/RemoveVisibilityCallBackForID) are left as they are.
+    // Medium LAND still has to be drawn there, so Attach3D gets its own hooks (see Hook_LandUpdateMap).
     {
         static const uint64_t kVisSites[10] = {
             0x14039cf37, 0x14039cf69,   // TESObjectLAND::SetFormID
@@ -1025,8 +1164,25 @@ static void ApplyDeferred() {
             if (!cave) Log("ERROR: no room for the previs map fix; not installed");
             else {
                 s_visSkipped = (volatile LONG*)(cave + cnt);
-                for (uint64_t va : kVisSites) Write5(va, va == 0x140410b64 ? 0xE9 : 0xE8, cave);
-                Log("previs map fix installed: medium form IDs are kept out of the previs object map (10 sites)");
+                // The hooks call the functions that Attach3D itself calls for LAND made at run time: check they are there
+                static const struct { uint64_t va, to; } kLandCalls[] = {
+                    {0x1403a19c0, 0x140109d10},   // TESObjectCELL::GetChildNode
+                    {0x1403a19d2, 0x1427af460},   // MultiCellVisibilityData::RegisterDynamicObject
+                    {0x1403a19f4, 0x142809720},   // BSPreCulledObjects::AddVisibilityCallBackForObj
+                    {0x1403a1a59, 0x142809310},   // BSPreCulledObjects::AddVisibilityCallBackForID
+                };
+                bool land = BytesAt(Addr(0x1403a19c5), "488b0ddcf05205");   // mov rcx, [1458D0AA8h]
+                for (const auto& call : kLandCalls) land = land && Rel32Target(Addr(call.va), 0xE8) == Addr(call.to);
+                uint8_t* landMap = land ? AbsJumpStub((void*)&Hook_LandUpdateMap) : nullptr;
+                uint8_t* landCallback = landMap ? AbsJumpStub((void*)&Hook_LandAddCallback) : nullptr;
+                land = landCallback != nullptr;
+                for (uint64_t va : kVisSites)
+                    Write5(va, va == 0x140410b64 ? 0xE9 : 0xE8, land && va == 0x1403a1a3b ? landMap : cave);
+                if (land) Write5(0x1403a1a59, 0xE8, landCallback);
+                else Log("ERROR: TESObjectLAND::Attach3D does not match 1.10.163: terrain of medium worldspaces may not be "
+                         "drawn where the worldspace has previs");
+                Log("previs map fix installed: medium form IDs are kept out of the previs object map (10 sites)%s",
+                    land ? "; medium terrain is drawn as a dynamic object" : "");
             }
         }
     }
@@ -1226,6 +1382,21 @@ __declspec(dllexport) uint8_t* MM_TestCave(size_t* used) {
     *used = s_caveUsed;
     return s_cave;
 }
+__declspec(dllexport) void MM_TestSetLoading(bool on) { s_loadingSave = on; }
+__declspec(dllexport) void MM_TestMessage(uint32_t type, void* data) {
+    F4SEMessagingInterface::Message msg = {};
+    msg.type = type;
+    msg.data = data;
+    OnF4SEMessage(&msg);
+}
+__declspec(dllexport) void MM_TestSetMyGamesDir(const char* dir) { g_myGamesDir = dir; }
+__declspec(dllexport) void MM_TestWriteSaveList(const char* saveName) { WriteSaveMediumList(saveName); }
+// Reads <save>.fos.mm; returns the number of names, or -1 if there is no usable list
+__declspec(dllexport) int MM_TestReadSaveList(const char* saveName) {
+    ReadSaveMediumList(saveName);
+    return s_haveSaveMediumNames ? (int)s_saveMediumNames.size() : -1;
+}
+__declspec(dllexport) long MM_TestLandDynamic() { return s_landDynamic; }
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
     s_haveSaveMediumNames = count != 0;
