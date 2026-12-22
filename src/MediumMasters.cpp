@@ -167,13 +167,14 @@ static const uint32_t kMaxSmall = 4096;
 struct MediumTable {
     TESFile** smallData;   // the array it was built from
     uint32_t smallSize;
+    LONG adds;             // s_adds when it was built
     uint32_t count;
     TESFile* medium[kMaxMedium];
     uint16_t posToMedium[kMaxSmall];
 };
 static MediumTable s_emptyTable;
 static MediumTable* volatile s_table = &s_emptyTable;
-static volatile LONG s_dirty = 1;
+static volatile LONG s_adds = 1;   // plugins added to the live arrays so far; a table built at another count is out of date
 static SRWLOCK s_rebuildLock = SRWLOCK_INIT;
 static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patched the precombine mesh-name mask
 static bool s_warnedFullSlots = false;
@@ -211,17 +212,17 @@ static MediumTable* Table() {
     MediumTable* t = s_table;
     TESFile** data = coll ? coll->smallFiles : nullptr;
     uint32_t size = coll ? coll->smallSize : 0;
-    if (!s_dirty && t->smallData == data && t->smallSize == size) return t;
+    if (t->adds == s_adds && t->smallData == data && t->smallSize == size) return t;
     AcquireSRWLockExclusive(&s_rebuildLock);
     t = s_table;
-    if (s_dirty || t->smallData != data || t->smallSize != size) {
+    if (t->adds != s_adds || t->smallData != data || t->smallSize != size) {
         // A new table each time; the old one is kept (a few KB per data reload), as other threads may still read it
         MediumTable* next = (MediumTable*)VirtualAlloc(NULL, sizeof(MediumTable), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!next) {
             ReleaseSRWLockExclusive(&s_rebuildLock);
             return t;
         }
-        InterlockedExchange(&s_dirty, 0);   // before the build: an add during it marks the table out of date again
+        next->adds = InterlockedCompareExchange(&s_adds, 0, 0);   // read before the build: an add during it leaves the table out of date
         BuildTable(next, coll);
         MemoryBarrier();
         s_table = next;
@@ -361,8 +362,9 @@ static uint32_t SavedIDToLive(TESFile* file, uint32_t formID, bool wasMedium) {
     if (wasMedium) {
         id &= 0xFFFF;
         if ((FileFlags(file) & kFlag_Light) && id > 0xFFF) return 0;   // now light: no room for it
-    } else if ((formID >> 24) == 0xFE && IsActiveMedium(file, nullptr)) {
-        id &= 0xFFF;
+    } else if (IsActiveMedium(file, nullptr)) {
+        if ((formID >> 24) == 0xFE) id &= 0xFFF;
+        else if (id > 0xFFFF) return 0;   // was full: the record was renumbered, and cutting the ID would give another one
     }
     Hook_AdjustFormIDFileIndex(file, &id);
     return id;
@@ -388,7 +390,7 @@ static uint32_t __cdecl Hook_SaveConvertFormID(TESFileCollection* saveColl, uint
 static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
     // Every add, not only medium ones: a reload can refill the array at the same address and size with the medium
     // files at other positions
-    InterlockedExchange(&s_dirty, 1);
+    InterlockedIncrement(&s_adds);
     uint32_t flags = FileFlags(file);
     if (flags & kFlag_Light) return true;
     TESFileCollection* coll = LiveCollection();
@@ -629,8 +631,8 @@ static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Save companion file: <save>.fos.mm, the save's medium plugins in medium index order. Lines: "MediumMasters 2 <count>",
-// one plugin name each, "end". (Format 1, beta 1: only the names.) A file that is cut short is not used: a wrong order
-// would give every FD form ID in the save to the wrong plugin.
+// one plugin name each, "end". A file that is cut short is not used: a wrong order would give every FD form ID in the save
+// to the wrong plugin. Format 1 (beta 1) has only the names, so a cut between two lines can't be recognised there.
 
 static std::string SavePath(const char* saveName) {
     std::string local = "Saves\\";
@@ -668,7 +670,9 @@ static void WriteSaveMediumList(const char* saveName) {
     Log("ERROR: could not write %s: the save does not record its medium plugins; keep them in this order until the next "
         "save", path.c_str());
     DeleteFileA(temp.c_str());
-    DeleteFileA(path.c_str());   // an older save's list under this name would be worse than none
+    // an older save's list under this name would be worse than none
+    if (!DeleteFileA(path.c_str()) && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        Log("ERROR: the old %s could not be deleted either: delete it before loading this save", path.c_str());
 }
 
 static bool IsPluginName(const std::string& s) {
@@ -738,6 +742,8 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
         InterlockedExchange(&s_f4seMediumResolved, 0);
         InterlockedExchange(&s_f4seMediumDropped, 0);
         s_loadingSave = true;
+        s_saveMediumNames.clear();
+        s_haveSaveMediumNames = false;
         if (msg->data) ReadSaveMediumList((const char*)msg->data);
         break;
     case F4SEMessagingInterface::kMessage_PostLoadGame:
@@ -745,13 +751,14 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
             Log("previs map: %ld medium registrations kept out so far this session, %ld medium terrain cells drawn as dynamic",
                 *s_visSkipped, s_landDynamic);
         if (s_f4seMediumResolved || s_f4seMediumDropped)
-            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded)",
+            Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded, or no room for the ID in its new type)",
                 s_f4seMediumResolved, s_f4seMediumDropped);
         s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
         break;
     case F4SEMessagingInterface::kMessage_NewGame:
+        s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
         break;
@@ -1376,6 +1383,12 @@ __declspec(dllexport) uint8_t* MM_TestCave(size_t* used) {
     return s_cave;
 }
 __declspec(dllexport) void MM_TestSetLoading(bool on) { s_loadingSave = on; }
+__declspec(dllexport) void MM_TestMessage(uint32_t type, void* data) {
+    F4SEMessagingInterface::Message msg = {};
+    msg.type = type;
+    msg.data = data;
+    OnF4SEMessage(&msg);
+}
 __declspec(dllexport) void MM_TestSetMyGamesDir(const char* dir) { g_myGamesDir = dir; }
 __declspec(dllexport) void MM_TestWriteSaveList(const char* saveName) { WriteSaveMediumList(saveName); }
 // Reads <save>.fos.mm; returns the number of names, or -1 if there is no usable list

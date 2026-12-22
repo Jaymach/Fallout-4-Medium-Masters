@@ -243,6 +243,7 @@ int main(int argc, char** argv) {
     older.files = olderFiles; older.fsize = 6; older.small = olderSmall; older.ssize = 3;
     Check("save: light FE002ABC, medium now -> FD000ABC", convert(&older, 0xFE002ABC), 0xFD000ABC);
     Check("save: full 05001234, medium now -> FD011234", convert(&older, 0x05001234), 0xFD011234);
+    Check("save: full 05012345, medium now, ID above FFFF -> 0", convert(&older, 0x05012345), 0);
     Check("save: light FE001ABC, still light -> FE000ABC", convert(&older, 0xFE001ABC), 0xFE000ABC);
     const char* changed[] = {"MediumOne.esp", "FullPlugin.esp", "LightPlugin.esp"};
     setSaveNames(changed, 3);
@@ -293,8 +294,33 @@ int main(int argc, char** argv) {
     Check("F4SE resolve light FE002ABC, medium now -> FD000ABC", (resolve(0xFE002ABC, &r), r), 0xFD000ABC);
     r = 0;
     Check("F4SE resolve full 05001234, medium now -> FD011234", (resolve(0x05001234, &r), r), 0xFD011234);
-    Check("F4SE resolve light FE001ABC, still light: left to F4SE", resolve(0xFE001ABC, &r), 0);
-    Check("F4SE resolve created FF000801: left to F4SE", resolve(0xFF000801, &r), 0);
+    // Left to F4SE: no answer, and not counted as a medium ID that was dropped
+    typedef void (*TestCounts_t)(long*, long*);
+    TestCounts_t counts = (TestCounts_t)GetProcAddress(dll, "MM_TestF4SECounts");
+    auto leftToF4SE = [&](uint32_t id) {
+        long a, b, c, d;
+        counts(&a, &b);
+        bool answered = resolve(id, &r);
+        counts(&c, &d);
+        return !answered && a == c && b == d;
+    };
+    auto dropped = [&](uint32_t id) {
+        long a, b, c, d;
+        counts(&a, &b);
+        bool answered = resolve(id, &r);
+        counts(&c, &d);
+        return !answered && a == c && d == b + 1;
+    };
+    Check("F4SE resolve light FE001ABC, still light: left to F4SE", leftToF4SE(0xFE001ABC), 1);
+    Check("F4SE resolve full 0300F00D, still full: left to F4SE", leftToF4SE(0x0300F00D), 1);
+    Check("F4SE resolve created FF000801: left to F4SE", leftToF4SE(0xFF000801), 1);
+    Check("F4SE resolve full 05012345, medium now, ID above FFFF: dropped", dropped(0x05012345), 1);
+    typedef bool (*TestHandle_t)(uint64_t, uint64_t*);
+    TestHandle_t handleOf = (TestHandle_t)GetProcAddress(dll, "MM_TestResolveHandle");
+    uint64_t h = 0;
+    Check("F4SE handle 00012345:FE002ABC, medium now", (handleOf(0x00012345FE002ABCULL, &h), h), 0x00012345FD000ABCULL);
+    h = 7;
+    Check("F4SE handle 00012345:05012345: no answer", handleOf(0x0001234505012345ULL, &h) || h != 7, 0);
     setSaveNames(changed, 3);
     r = 0;
     Check("F4SE resolve (list) FD01F00D, full now -> 0300F00D", (resolve(0xFD01F00D, &r), r), 0x0300F00D);
@@ -303,7 +329,7 @@ int main(int argc, char** argv) {
     r = 0;
     Check("F4SE resolve (no list) FD00F00D = the save's medium 0 -> FD01F00D", (resolve(0xFD00F00D, &r), r), 0xFD01F00D);
     setLoading(false);
-    Check("F4SE resolve FE002ABC outside a load: left to F4SE", resolve(0xFE002ABC, &r), 0);
+    Check("F4SE resolve FE002ABC outside a load: left to F4SE", leftToF4SE(0xFE002ABC), 1);
 
     // 7. Mods-menu reload: the array is cleared and rebuilt as [MediumTwo, LightPlugin]; MediumOne is gone
     live->ssize = 0;
@@ -453,6 +479,22 @@ int main(int argc, char** argv) {
         Check("F4SE counters: removed-plugin ID counted as dropped", drop > 0, 1);
     }
 
+    // F4SE's messages start and end a load (2 PreLoadGame, 3 PostLoadGame, 8 NewGame). They reset the counters above
+    typedef void (*TestMessage_t)(uint32_t, void*);
+    TestMessage_t message = (TestMessage_t)GetProcAddress(dll, "MM_TestMessage");
+    *(Coll**)A(0x145a73360) = &older;
+    setSaveNames(changed, 3);
+    message(2, nullptr);
+    r = 0;
+    Check("messages: PreLoadGame starts a load", (resolve(0x05001234, &r), r), 0xFD001234);
+    Check("messages: PreLoadGame without a name drops the last save's list", convert(&older, 0xFD01F00D), 0);
+    message(3, nullptr);
+    Check("messages: PostLoadGame ends the load", leftToF4SE(0x05001234), 1);
+    message(2, nullptr);
+    message(8, nullptr);
+    Check("messages: NewGame ends a load that never finished", leftToF4SE(0x05001234), 1);
+    setSaveNames(nullptr, 0);
+
     // 16. Previs object map: the 10 form-ID call sites of UpdateIDto3DMap (0x142809160) skip FD IDs
     {
         static const uint64_t sites[10] = {0x14039cf37, 0x14039cf69, 0x1403a1a3b, 0x1403a205e, 0x1404017fa,
@@ -575,8 +617,9 @@ int main(int argc, char** argv) {
         Check("save list: written and read back, 1 name", readList("Test"), 1);
         Check("save list: FD00F00D -> MediumTwo, FD00F00D", convert(&save, 0xFD00F00D), 0xFD00F00D);
         Check("save list: no temporary file left", exists(temp), 0);
-        put("MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\nend\n");
+        put("MediumMasters 2 2\nMediumOne.esp\nMediumTwo.esm\nend\n");
         Check("save list: complete list of 2", readList("Test"), 2);
+        Check("save list: FD01F00D -> MediumTwo by name, now FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
         put("MediumMasters 2 2\nMediumTwo.esm\n");
         Check("save list: cut after a line -> not used", readList("Test"), (uint64_t)-1);
         put("MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\n");
