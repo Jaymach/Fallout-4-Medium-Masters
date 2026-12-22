@@ -1,0 +1,216 @@
+# MediumMasters for Fallout 4 (OG 1.10.163)
+
+Starfield-style **medium master** plugins for old-gen Fallout 4 with F4SE 0.6.23.
+
+| | Full plugin | Medium plugin | Light plugin (ESL) |
+|---|---|---|---|
+| Load-order slot | its own (00-FC) | shared slot **FD** | shared slot FE |
+| How many | 253 | **256** | 4096 (minus mediums) |
+| New records each | ~16 million | **65,535** (object IDs 0001-FFFF) | 4,095 (001-FFF) |
+| Form IDs | `xxyyyyyy` | **`FDxxyyyy`** | `FExxxyyy` |
+| Header flag | none | **TES4 flag 0x400** (Starfield's medium flag) | 0x200 |
+
+Medium plugins never use one of the 254 full slots, but they can hold 16 times as many new records as a light plugin.
+That covers most mods too big to ESLify (quest mods, companions and large interiors).
+
+## Install
+
+1. Put `F4SE\Plugins\MediumMasters.dll` in `Data\F4SE\Plugins\` (or install the zip with Vortex).
+2. Start the game through F4SE. Check the log once: every plugin it lists as medium should be one you converted. `Documents\My Games\Fallout4\F4SE\MediumMasters.log` lists every medium plugin and
+   its index, for example `medium 00: MediumTest.esp (form IDs FD000001-FD00FFFF)`.
+
+## Make a plugin medium
+
+`MediumMasters - Set Medium Flag.pas` is adapted from Exo-ESLifier v3 (priority version), with the IOVR baking of
+eXoFilenameOverride. Load the plugin in FO4Edit with every plugin that uses it as a master, select the plugin itself
+and apply the script. It:
+
+1. refuses ESL-flagged plugins (remove the flag, save, restart FO4Edit, run again). Plugins with new worldspaces are fine
+2. plans every ID before changing anything: records at 0001-FFFF that a save can know keep their IDs; everyone else
+   tries to keep its lower 4 hex digits, by priority (things saves store by ID first, then object mods, loose mods and
+   effects, then the rest); records that lose out take the lowest free ID from 0800 up
+3. sets every INFO's IOVR (Override FileName) to `00` plus its current ID, replacing any it had, in the plugin and in
+   its overrides, so voice files keep their names
+4. moves records to free IDs first, then gives the keepers their slots, updating overrides and references in all loaded
+   plugins
+5. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
+   because FO4Edit doesn't display that flag
+6. logs every change to `Edit Scripts\MediumMasters.log` (replaced on each run)
+
+Save the plugin and the plugins whose references changed. Check the log for NPCs (FaceGen files are named by FormID),
+cells (precombined meshes are named by cell FormID), and anything a script or DLL config names by its ID. Renumbered
+forms are new forms to an existing save.
+
+## Test it (MediumTest.esp and MediumTestPatch.esp)
+
+1. Copy both test plugins to `Data` and enable them, with MediumTestPatch.esp after MediumTest.esp.
+2. The log should show `medium 00: MediumTest.esp`.
+3. Open the console and run:
+   - `help MMTest 4`: the three globals should show form IDs **FD000801, FD00F00D, FD00FFFF**.
+     F00D and FFFF are beyond a light plugin's limit.
+   - `GetGlobalValue MMTestGlobalLow` should be 7, and `GetGlobalValue MMTestGlobalMax` should be 65535.
+   - `GetGlobalValue MMTestGlobalHigh` should be **99**, from MediumTestPatch.esp. That proves a normal plugin can
+     override a record in a medium plugin.
+4. Saves: run `set MMTestGlobalLow to 123`, save, quit to the main menu and load that save.
+   `GetGlobalValue MMTestGlobalLow` should still be 123. A `<save>.fos.mm` file should be next to the save.
+
+## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
+
+The 22 core sites are all-or-nothing: if any of them differs (another version, or another mod patched the same code),
+the plugin patches nothing, says so in the log, and medium-flagged plugins load as ordinary full plugins. The
+FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
+a mismatch there skips only that fix and is logged.
+
+- **Header read** (`TESFile::LoadTESInfo`): keeps the 0x400 flag, which the engine would otherwise throw away.
+- **Load order** (`CompileFiles` twice, `AddCompiledFile`, `HotLoadPlugin`): medium plugins go into the engine's
+  light-plugin array, so they load, open and appear in the save's plugin list like light plugins. Each gets the next
+  medium index.
+- **Form IDs** (`TESFile::AdjustFormIDFileIndex`): every load-time form ID goes through this function, and records in
+  medium plugins get `FDxxyyyy` there.
+- **New or override reference** (`TESObjectREFR::InitItemImpl`): the engine compares a reference's top byte with
+  its plugin's slot number. Medium plugins keep slot `FE` internally, like light plugins, so each one doesn't get a
+  disk page cache of its own and they can't share one. This check gets `FD` for them instead.
+- **Form ID to plugin** (7 places): `FD` IDs find their medium plugin. These are the lookups in:
+  - file collections
+  - `GetCompiledFileForFormID`
+  - `BGSConstructFormsInAllFilesMap`
+  - save loading
+  - form streaming
+  - precombined-mesh folder names
+  - voice-file folder names
+- **Plugin's own object ID** (9 places): masked with 0xFFFF for medium plugins. These are:
+  - static-collection mesh names (2)
+  - FaceGen face texture names (2: `FaceCustomization\<plugin>\%08X_*.dds`)
+  - FaceGen head mesh name (`FaceGenData\FaceGeom\<plugin>\%08X.NIF`, `TESNPC::GetFaceGenGeomFileName`)
+  - voice-file names
+  - holotape text
+  - cell grouping keys (2)
+- **Mods-menu reloads**: the medium table is rebuilt from the engine's light array whenever it changes. That includes
+  the reload after you change mods in the in-game Mods menu.
+- **F4SE co-saves**: F4SE's `ResolveFormId` and `ResolveHandle` are wrapped so that medium form IDs and object
+  handles map by plugin name too. That covers other F4SE plugins' co-save data and F4SE's own: its saved script
+  event registrations (remote events, key, control, camera and furniture events) resolve through the same interface
+  table (`PapyrusEvents.h` in F4SE 0.6.23). After each load the log reports how many medium form IDs F4SE resolved
+  and how many it dropped because their plugin is no longer loaded as medium.
+- **Accidental flags**: a plugin with the 0x400 flag whose header says it has used object IDs above FFFF (Next
+  Object ID above 010000) loads as a full plugin, with a warning in the log. A stray flag can't make its records
+  collide. The FO4Edit script sets Next Object ID when it converts a plugin.
+- **Integrity check**: once every F4SE plugin has loaded, and again when game data has loaded, the log confirms the
+  patches are still intact. If another plugin has overwritten one, the log reports an error.
+- **Saves**: on every save a `<save>.fos.mm` text file lists the medium plugins in index order. On load, a medium form
+  ID maps to its plugin by name, so adding, removing or reordering medium plugins mid-playthrough is handled.
+  A medium plugin that was removed drops its forms, as any removed plugin does.
+
+## Limits and untested areas
+
+- **Saves made with medium plugins need this DLL.** Without it those plugins load as full plugins and the save's
+  form IDs no longer match.
+- At most 253 full plugins (00-FC). A 254th full plugin would clash with slot FD; the log reports it.
+- Light and medium plugins share the engine's 4096-entry light array.
+- **Don't reference forms in medium plugins from DLL config files.** Base Object Swapper, Spell Perk Item
+  Distributor, RobCo Patcher, Daytripper and similar mods turn `Plugin|ID` entries into form IDs themselves. For a
+  plugin that isn't light-flagged they use slot number plus ID, which for a medium plugin gives `FE00yyyy`: a record
+  in one of your first 16 light plugins, not the medium one. Keep those config entries pointing at full or light
+  plugins. Their ordinary use, and Papyrus `Game.GetFormFromFile`, are unaffected.
+- **Plugins that list light plugins**, such as SmallFileApi.dll and F4SE's light-plugin Papyrus functions, will list
+  medium plugins as light ones.
+- **Terrain, precombines and previs** in medium plugins (below) were tested in the emulator and test harness, not yet
+  in game with a real medium worldspace mod. That medium objects stay visible when kept out of the previs table is
+  reasoned from the game code, not yet seen in game.
+- **The Creation Kit drops the flag** when it saves a plugin. Run the FO4Edit script again after CK edits.
+- **Converting a plugin you already use** mid-playthrough is safe for the game's own save data only from a full
+  plugin whose records all keep their IDs (object IDs already 0001-FFFF). Renumbering breaks references in existing
+  saves, just as ESL compaction does. Converting a light plugin mid-playthrough is not safe yet (see Known issues).
+- **Tools** see medium plugins as ordinary plugins. FO4Edit, the Creation Kit, LOOT and Vortex don't know the flag:
+  FO4Edit keeps it when saving, and Vortex may warn about the full-plugin count.
+
+## Terrain, precombines and previs for medium plugins
+
+MediumMasters makes new-worldspace terrain, precombined meshes, previs and the `.cdx` index work for **medium**
+plugins. It does **not change anything for light (ESL-flagged) plugins**: keep ESLTerrainFix.dll installed for those.
+The two work together in either load order. MediumMasters patches these sites after every F4SE plugin has loaded. Where
+ESLTerrainFix has patched a site, MediumMasters takes medium (FD) form IDs and hands everything else to ESLTerrainFix's
+code. Without ESLTerrainFix, everything that isn't medium runs the game's original code.
+
+- **Terrain**: while the game reloads a cell's LAND, the form/group-label check (0x1401547E0) matches a medium form by
+  its 4-digit object ID.
+- **Precombined meshes**: folder names use `& 0xFFFF` for medium cells.
+- **Previs (.uvd)** names (3 sites): the same mask for medium cells.
+- **.cdx**: a medium plugin's index is `FD | medium index << 8`, and its keys get the medium index in bits 48-55, so
+  they match the runtime FormIDs.
+
+Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (both default to on; they only affect medium plugins):
+
+```ini
+[Fixes]
+bTerrain=1
+bPrecombinesPrevis=1
+```
+
+Each group is checked byte for byte on its own: every site must hold either the 1.10.163 bytes or ESLTerrainFix 1.2's
+patch. If one doesn't, only that group is skipped and the log says so. The log also says whether ESLTerrainFix was
+found and chained to.
+
+For precombines and previs in a medium plugin, generate them in the Creation Kit while it is an ordinary plugin, with
+its object IDs already in 0001-FFFF (run the FO4Edit script first). Ship the generated files unchanged.
+
+**What previs does for a medium plugin:** its precombined meshes are culled by its previs; its loose references are
+always drawn.
+
+The game keeps one table that matches previs IDs to loaded 3D. It files its own precombined meshes there under
+`FD000000 | (cellX & 31) << 19 | (cellY & 31) << 14 | index`, with x = y = 0 for interior cells, and its previs
+culling never builds a medium form ID (`FDmmyyyy`). A medium reference or LAND record filed under its own ID could
+therefore replace or remove a precombine's entry, and nearby vanilla precombines could flicker or vanish. MediumMasters
+keeps medium form IDs out of that table at all 10 places that file real form IDs; the 4 places that file precombines
+are unchanged. Without this, a collision needed a medium object ID whose lower 14 bits are below a loaded cell's
+precombine count: `4000-40xx`, `8000-80xx` and `C000-C0xx`, and for medium index 00 in interiors also `0001-00xx`.
+LAND visibility callbacks, which turn grass on and off, are left as they are.
+
+The log line "previs map: N medium registrations kept out so far this session" (after each load) shows it working.
+In game, check that a medium plugin's objects in a vanilla exterior cell with previs stay visible, and that nearby
+vanilla buildings don't flicker.
+
+## Repository layout, building and testing
+
+- `src/MediumMasters.cpp`: the whole F4SE plugin.
+- `dist/F4SE/Plugins/MediumMasters.ini`: its settings file. A release zip is `F4SE/Plugins/MediumMasters.dll` plus this.
+- `tools/MediumMasters - Set Medium Flag.pas`: the FO4Edit script. `tools/fpcheck/check.sh` syntax-checks it with Free
+  Pascal against stub declarations of the xEdit script API (it does not run it).
+- `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
+- `test/harness.cpp`: the test program.
+
+**Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
+
+**Test:** the harness needs your own Fallout4.exe 1.10.163 with Steam's DRM wrapper removed. It isn't included and must
+never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000` and run it on Windows or under Wine:
+
+```
+harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash]
+```
+
+`plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, and `geomclash` and `visclash`
+simulate another plugin having patched the FaceGen mesh site or a previs map site first. The output folder receives
+the log and dumps of the patched game code: keep them private, as they contain game code.
+
+## Known issues (not fixed yet)
+
+Found in a code review, confirmed against the game code; fixes are planned.
+
+- **Light to medium on an existing save:** save IDs of a plugin that was light (`FE003ABC`) map to the wrong record
+  (`FDmm3ABC` instead of `FDmm0ABC`). Only a plugin that sat at light slot 000 converts correctly.
+- **Medium to full or light on an existing save:** the plugin's forms are dropped (with the `.fos.mm` file) or bound
+  to another medium plugin's records (without it). This includes plugins MediumMasters itself loads as full because of
+  their header.
+- **A save without its `.fos.mm` file** (copied, renamed by a save manager, not synced) falls back to the save's own
+  plugin order, which is wrong if a medium plugin was added, removed or unflagged since. This isn't logged yet.
+- **F4SE co-save data** of a plugin converted between full or light and medium mid-playthrough can be dropped or
+  bound to the wrong record.
+- **Running the FO4Edit script a second time** on an already converted plugin resets the IOVR of every renumbered
+  dialogue line to its new ID, so those lines go silent. The script also overwrites IOVRs a plugin already had. After
+  CK edits, set the flag again with a hex editor rather than re-running the script: the TES4 record flags start at
+  byte 8 of the file, so add `04` to the byte at offset 9 (for example `01 00` becomes `01 04`).
+- **Partial selections in FO4Edit:** run the script on the whole plugin; with only some records selected, records
+  left out keep IDs above FFFF.
+
+A new game with converted plugins avoids the save-related items.
+

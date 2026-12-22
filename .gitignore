@@ -1,0 +1,10 @@
+# build outputs
+*.dll
+*.exe
+*.o
+*.ppu
+# never commit game files or anything taken from them
+Fallout4.exe
+fo4.exe
+out/
+*.bin
