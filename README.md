@@ -195,7 +195,7 @@ and grass.
   Pascal against stub declarations of the xEdit script API (it does not run it).
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program.
-- `release/MediumMasters-1.0.0-beta.1.zip`: the built plugin, ready to install with Vortex. It hasn't been tested in
+- `release/MediumMasters-1.0.0-beta.2.zip`: the built plugin, ready to install with Vortex. It hasn't been tested in
   game yet, and it is older than the source: it doesn't have the fixes for terrain in worldspaces with previs, for
   plugins that changed type since a save, and for incomplete `.fos.mm` files.
 
