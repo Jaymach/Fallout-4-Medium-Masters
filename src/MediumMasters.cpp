@@ -217,10 +217,10 @@ static MediumTable* Table() {
             ReleaseSRWLockExclusive(&s_rebuildLock);
             return t;
         }
+        InterlockedExchange(&s_dirty, 0);   // before the build: an add during it marks the table out of date again
         BuildTable(next, coll);
         MemoryBarrier();
         s_table = next;
-        InterlockedExchange(&s_dirty, 0);
         t = next;
     }
     ReleaseSRWLockExclusive(&s_rebuildLock);
@@ -360,6 +360,9 @@ static uint32_t __cdecl Hook_SaveConvertFormID(TESFileCollection* saveColl, uint
 // Replaces the GetSmallFile call where a file is put in the full or light array (4 sites): medium files go in the
 // light array. The medium table is rebuilt from that array afterwards.
 static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
+    // Every add, not only medium ones: a reload can refill the array at the same address and size with the medium
+    // files at other positions
+    InterlockedExchange(&s_dirty, 1);
     uint32_t flags = FileFlags(file);
     if (flags & kFlag_Light) return true;
     TESFileCollection* coll = LiveCollection();
@@ -386,7 +389,6 @@ static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
             Log("ERROR: light/medium array full; %s loads as a full plugin", FileName(file));
             return false;
         }
-        InterlockedExchange(&s_dirty, 1);
         Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", mediums, FileName(file), mediums, mediums);
         return true;
     }

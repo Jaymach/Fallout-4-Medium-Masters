@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
     // 7. Mods-menu reload: the array is cleared and rebuilt as [MediumTwo, LightPlugin]; MediumOne is gone
     live->ssize = 0;
     uint32_t probe = 0x01000001;
-    adjust(full, &probe);   // the table follows the empty array
+    adjust(full, &probe);
     *(uint16_t*)(m2->b + 0x372) = 0;
     *(uint16_t*)(light->b + 0x372) = 1;
     m1->b[0x370] = 0xFF;
@@ -282,6 +282,12 @@ int main(int argc, char** argv) {
     *(uint16_t*)(light->b + 0x372) = 0; *(uint16_t*)(m2->b + 0x372) = 1;
     live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); live->ssize = 2;
     { uint32_t id = 0x0100F00D; adjust(m2, &id); Check("reorder in place: MediumTwo still medium 00 -> FD00F00D", id, 0xFD00F00D); }
+    // same array and size again, no medium in it any more: the old table must not answer
+    FakeFile* light2 = MakeFile("LightTwo.esp", 0x200, 0xFE, 1);
+    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(light2); smalls[1] = light2; live->ssize = 2;
+    Check("reload without mediums: lookup FD00F00D -> none", (uintptr_t)collLookup(live, 0xFD00F00D), 0);
+    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); smalls[1] = m2; live->ssize = 2;
+    Check("reload with MediumTwo back: lookup FD00F00D", (uintptr_t)collLookup(live, 0xFD00F00D), (uintptr_t)m2);
 
     // 8. Medium flag on a plugin whose header has used IDs above FFFF: loads as a full plugin, flag dropped
     FakeFile* accidental = MakeFile("OldBigPlugin.esp", 0x400, 0xFF, 0);
