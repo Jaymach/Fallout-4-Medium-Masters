@@ -16,8 +16,9 @@ That covers most mods too big to ESLify (quest mods, companions and large interi
 ## Install
 
 1. Put `F4SE\Plugins\MediumMasters.dll` in `Data\F4SE\Plugins\` (or install the zip with Vortex).
-2. Start the game through F4SE. Check the log once: every plugin it lists as medium should be one you converted. `Documents\My Games\Fallout4\F4SE\MediumMasters.log` lists every medium plugin and
-   its index, for example `medium 00: MediumTest.esp (form IDs FD000001-FD00FFFF)`.
+2. Start the game through F4SE. `Documents\My Games\Fallout4\F4SE\MediumMasters.log` lists every medium plugin and its
+   index, for example `medium 00: MediumTest.esp (form IDs FD000001-FD00FFFF)`. Check it once: every plugin it lists
+   should be one you converted.
 
 ## Make a plugin medium
 
@@ -26,7 +27,8 @@ eXoFilenameOverride. Load the plugin in FO4Edit with every plugin that uses it a
 and apply the script. It:
 
 1. refuses ESL-flagged plugins (remove the flag, save, restart FO4Edit, run again), and a selection that leaves out some
-   of the plugin's own records. Plugins with new worldspaces are fine
+   of the plugin's own records. It also refuses a plugin that another loaded plugin injects records into above FFFF; IDs
+   of records injected at 0001-FFFF are left alone. Plugins with new worldspaces are fine
 2. plans every ID before changing anything: records at 0001-FFFF that a save can know keep their IDs; everyone else
    tries to keep its lower 4 hex digits, by priority (things saves store by ID first, then object mods and static
    collections, loose mods and effects, then the rest); records that lose out take the lowest free ID from 0800 up
@@ -62,7 +64,7 @@ The script can be run again on a plugin it has already converted, for example af
 ## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
 
 The 22 core sites are all-or-nothing: if any of them differs (another version, or another mod patched the same code),
-the plugin patches nothing, says so in the log, and medium-flagged plugins load as ordinary full plugins. The
+the plugin patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
 FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
 a mismatch there skips only that fix and is logged.
 
@@ -101,13 +103,16 @@ a mismatch there skips only that fix and is logged.
 - **Accidental flags**: a plugin with the 0x400 flag whose header says it has used object IDs above FFFF (Next
   Object ID above 010000) loads as a full plugin, with a warning in the log. A stray flag can't make its records
   collide. The FO4Edit script sets Next Object ID when it converts a plugin.
+- **If the core patches can't be installed**, a message box says so at startup: saves made with medium plugins must not
+  be loaded then, because their records would be lost.
 - **Integrity check**: once every F4SE plugin has loaded, and again when game data has loaded, the log confirms the
   patches are still intact. If another plugin has overwritten one, the log reports an error.
-- **Saves**: on every save a `<save>.fos.mm` text file lists the medium plugins in index order. On load, a medium form
-  ID maps to its plugin by name, so adding, removing or reordering medium plugins mid-playthrough is handled.
-  A medium plugin that was removed drops its forms, as any removed plugin does. The file is written in full before it
-  replaces the old one, and an incomplete one is not used. The log says when a list can't be written or is incomplete,
-  or when it is missing while a medium plugin is loaded. Lists written by beta 1 are still read.
+- **Saves**: every save records its medium plugins in index order, twice: in F4SE's co-save (`<save>.f4se`) and in a
+  `<save>.fos.mm` text file. On load, a medium form ID maps to its plugin by name, so adding, removing or reordering
+  medium plugins mid-playthrough is handled. A medium plugin that was removed drops its forms, as any removed plugin
+  does. The co-save's list is used first, so a `.fos.mm` that is missing, or left over from another save of that name,
+  does no harm. An incomplete list is never used. The log says which list was used, and when there is none while a
+  medium plugin is loaded. Saves made with beta 1 or 2 have only the `.fos.mm`, which is still read.
 - **Plugins that became medium, or stopped being medium, since the save**: form IDs map to the same object ID in the
   plugin's new range. That is the right record as long as the plugin's records kept their object IDs. An ID that doesn't
   fit the new type is dropped, because cutting it would give another record: above FFFF for medium, above FFF for light.
@@ -193,16 +198,18 @@ and grass.
 - `dist/F4SE/Plugins/MediumMasters.ini`: its settings file. A release zip is `F4SE/Plugins/MediumMasters.dll` plus this.
 - `tools/MediumMasters - Set Medium Flag.pas`: the FO4Edit script. `tools/fpcheck/check.sh` syntax-checks it with Free
   Pascal against stub declarations of the xEdit script API (it does not run it).
+- `tools/scripttest/run.sh` runs that script, with Free Pascal, on plugins built in memory. Its stand-in for xEdit
+  follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
-- `test/harness.cpp`: the test program.
-- `release/MediumMasters-1.0.0-beta.2.zip`: the built plugin, ready to install with Vortex. It hasn't been tested in
-  game yet, and it is older than the source: it doesn't have the fixes for terrain in worldspaces with previs, for
-  plugins that changed type since a save, and for incomplete `.fos.mm` files.
+- `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
+- `release/MediumMasters-1.0.0-beta.3.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+  been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 
 **Test:** the harness needs your own Fallout4.exe 1.10.163 with Steam's DRM wrapper removed. It isn't included and must
-never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000` and run it on Windows or under Wine:
+never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000`, and `test/fake_f4se.cpp` as
+`f4se_1_10_163_fake.dll` (`-shared`) next to `MediumMasters_test.dll`. Run it on Windows or under Wine:
 
 ```
 harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash]
@@ -215,13 +222,15 @@ code.
 
 ## Known issues
 
-- **A save without its `.fos.mm` file** (copied, renamed by a save manager, not synced) falls back to the save's own
-  plugin order. That is wrong if a medium plugin was added, removed or converted since. The log says when it happens, if a
-  medium plugin is loaded.
+- **A save that has lost both its `.f4se` co-save and its `.fos.mm` file** falls back to the save's own plugin order. That
+  is wrong if a medium plugin was added, removed or converted since. The log says when it happens, if a medium plugin is
+  loaded. Keep the `.f4se` file with its save when you copy it.
 - **A medium plugin that is light now** drops saved forms with object IDs above FFF: a light plugin has no room for them.
 - **Light and full plugins that became the other** (no medium involved) convert as they do without MediumMasters.
 - **IDs below 0800** can't be given out by the FO4Edit script while the plugin's header version is below 1.0: FO4Edit
   treats them as the base game's. That leaves 63,488 new records. A plugin with more needs a master and version
   1.0 first: set File Header > HEDR > Version to 1.0, save, restart FO4Edit and run the script.
+- **Records injected above FFFF:** the FO4Edit script refuses a plugin that another loaded plugin injects records into
+  above FFFF, because a medium plugin has no room for them. Plugins that aren't loaded in FO4Edit can't be checked.
 - **The FO4Edit script** only recognises an earlier conversion by the IOVRs it finds. If an INFO was renumbered by
   another tool that didn't set one, its voice file has to be renamed by hand.

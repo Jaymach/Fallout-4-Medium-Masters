@@ -630,12 +630,108 @@ int main(int argc, char** argv) {
         Check("save list: beta 1 format still read", readList("Test"), 2);
         put("MediumTwo.esm\r\nMediumOn");
         Check("save list: beta 1 format, cut -> not used", readList("Test"), (uint64_t)-1);
+        // The list in F4SE's co-save (<save>.f4se), written by the DLL's own callback into F4SE 0.6.23's file layout
+        std::string co = dir + "Saves\\Test.f4se";
+        typedef void (*F4SESave_t)(bool (*)(uint32_t, uint32_t, const void*, uint32_t));
+        static uint32_t recType, recVersion;
+        static std::string recData;
+        recType = 0;
+        ((F4SESave_t)GetProcAddress(dll, "MM_TestF4SESave"))([](uint32_t type, uint32_t version, const void* buf, uint32_t length) {
+            recType = type;
+            recVersion = version;
+            recData.assign((const char*)buf, length);
+            return true;
+        });
+        Check("co-save: record type MLST, version 1", recType == 0x4D4C5354 && recVersion == 1, 1);
+        Check("co-save: record is the full list", recData == "MediumMasters 2 1\nMediumTwo.esm\nend\n", 1);
+        auto u32 = [](std::string& o, uint32_t v) { o.append((const char*)&v, 4); };
+        auto chunk = [&](uint32_t type, uint32_t version, const std::string& data) {
+            std::string o;
+            u32(o, type); u32(o, version); u32(o, (uint32_t)data.size());
+            return o + data;
+        };
+        auto plugin = [&](uint32_t uid, uint32_t chunks, const std::string& data) {
+            std::string o;
+            u32(o, uid); u32(o, chunks); u32(o, (uint32_t)data.size());
+            return o + data;
+        };
+        auto coSave = [&](const std::string& plugins, size_t cut = 0) {
+            std::string o = "F4SE";
+            u32(o, 1); u32(o, 0x00060170); u32(o, 0x010A0A30); u32(o, 2);
+            o += plugins;
+            o.resize(o.size() - cut);
+            FILE* w = fopen(co.c_str(), "wb");
+            fwrite(o.data(), 1, o.size(), w);
+            fclose(w);
+        };
+        const uint32_t kUid = 0x4D4D6173, kList = 0x4D4C5354;
+        std::string other = plugin(0, 2, chunk(1, 1, std::string(5000, 'x')) + chunk(kList, 1, "not ours"));
+        std::string two = "MediumMasters 2 2\nMediumOne.esp\nMediumTwo.esm\nend\n";
+        DeleteFileA(file.c_str());
+        coSave(other + plugin(kUid, 1, chunk(recType, recVersion, recData)));
+        Check("co-save: list read without a .fos.mm", readList("Test"), 1);
+        coSave(other + plugin(kUid, 2, chunk(7, 1, "abc") + chunk(kList, 1, two)) + other);
+        Check("co-save: list after another record, 2 names", readList("Test"), 2);
+        Check("co-save: FD01F00D -> MediumTwo by name, now FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
+        put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        Check("co-save: preferred to a .fos.mm left by another save", readList("Test"), 2);
+        coSave(other);
+        Check("co-save: without our record, the .fos.mm is used", readList("Test"), 1);
+        DeleteFileA(file.c_str());
+        Check("co-save: without our record or .fos.mm: no list", readList("Test"), (uint64_t)-1);
+        coSave(other + plugin(kUid, 1, chunk(kList, 1, two)), 5);
+        Check("co-save: cut short -> not used", readList("Test"), (uint64_t)-1);
+        coSave(other + plugin(kUid, 1, chunk(kList, 1, two.substr(0, 30))));
+        Check("co-save: incomplete list -> not used", readList("Test"), (uint64_t)-1);
+        coSave(other + plugin(kUid, 1, chunk(kList, 2, two)));
+        Check("co-save: unknown record version -> not used", readList("Test"), (uint64_t)-1);
+        coSave(std::string("\x01\x02\x03", 3));
+        Check("co-save: nothing but a stub -> not used", readList("Test"), (uint64_t)-1);
+        DeleteFileA(co.c_str());
         CreateDirectoryA(temp.c_str(), NULL);   // makes the write fail
         put("MediumOne.esp\r\n");
         writeList("Test");
         Check("save list: failed write removes the older list", exists(file), 0);
         RemoveDirectoryA(temp.c_str());
         setSaveNames(nullptr, 0);
+    }
+
+    // 19. F4SE's serialization interface, with a stand-in F4SE module (test/fake_f4se.cpp)
+    {
+        std::string path = argv[2];
+        path = path.substr(0, path.find_last_of("\\/") + 1) + "f4se_1_10_163_fake.dll";
+        HMODULE fake = LoadLibraryA(path.c_str());
+        Check("F4SE interface: stand-in module loaded", fake != nullptr, 1);
+        if (fake) {
+            struct State { uint32_t uidPlugin, uid, savePlugin, wrong, type, version, length; char data[4096]; };
+            struct Ser {
+                uint32_t version;
+                void* fns[10];
+                bool (*ResolveHandle)(uint64_t, uint64_t*);
+                bool (*ResolveFormId)(uint32_t, uint32_t*);
+            };
+            Ser* ser = ((Ser * (*)()) GetProcAddress(fake, "Fake_Serialization"))();
+            State* st = ((State * (*)()) GetProcAddress(fake, "Fake_State"))();
+            void* iface = ((void* (*)())GetProcAddress(fake, "Fake_Interface"))();
+            void* fns[10];
+            memcpy(fns, ser->fns, sizeof(fns));
+            ((void (*)(void*, uint32_t))GetProcAddress(dll, "MM_TestHookSerialization"))(iface, 5);
+            Check("F4SE interface: unique ID set for our plugin", st->uid == 0x4D4D6173 && st->uidPlugin == 5, 1);
+            Check("F4SE interface: save callback set for our plugin", st->savePlugin, 5);
+            Check("F4SE interface: no other function called or replaced",
+                  st->wrong == 0 && memcmp(fns, ser->fns, sizeof(fns)) == 0, 1);
+            bool saved = ((bool (*)())GetProcAddress(fake, "Fake_Save"))();
+            Check("F4SE interface: the callback writes the list", saved && std::string(st->data, st->length) ==
+                  "MediumMasters 2 1\nMediumTwo.esm\nend\n", 1);
+            uint32_t id = 0;
+            Check("F4SE interface: full ID still goes to F4SE", ser->ResolveFormId(0x03001234, &id) ? id : 0, 0x03101234);
+            Check("F4SE interface: light ID still goes to F4SE", ser->ResolveFormId(0xFE012ABC, &id) ? id : 0, 0xFE112ABC);
+            id = 0;
+            Check("F4SE interface: medium ID is ours", ser->ResolveFormId(0xFD00F00D, &id) ? id : 0, 0xFD00F00D);
+            uint64_t h = 0;
+            Check("F4SE interface: medium handle is ours", ser->ResolveHandle(0x12345678FD00F00DULL, &h) ? h : 0, 0x12345678FD00F00DULL);
+            Check("F4SE interface: other handles still go to F4SE", ser->ResolveHandle(0x0000000003001234ULL, &h) ? h : 0, 0x1000003001234ULL);
+        }
     }
 
     // 17. Integrity check: overwrite one patched byte

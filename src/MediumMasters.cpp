@@ -87,6 +87,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
+static const char kVersionText[] = "1.0.0 beta 3";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -633,8 +634,16 @@ static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
 // Save companion file: <save>.fos.mm, the save's medium plugins in medium index order. Lines: "MediumMasters 2 <count>",
 // one plugin name each, "end". A file that is cut short is not used: a wrong order would give every FD form ID in the save
 // to the wrong plugin. Format 1 (beta 1) has only the names, so a cut between two lines can't be recognised there.
+//
+// The same text is also a record in F4SE's co-save (<save>.f4se), which save managers copy along with the save. On
+// loading, the co-save's list comes first: F4SE replaces the co-save on every save, while a .fos.mm can be left behind
+// from another save of the same name. The co-save is read here as a file, because F4SE only hands out its records after
+// the game has converted the save's form IDs.
 
-static std::string SavePath(const char* saveName) {
+static const uint32_t kCoSaveUID = 0x4D4D6173;    // 'MMas'
+static const uint32_t kCoSaveList = 0x4D4C5354;   // 'MLST'
+
+static std::string SavePath(const char* saveName, const char* extension) {
     std::string local = "Saves\\";
     char buf[MAX_PATH];
     const char* inis[] = {"Fallout4Custom.ini", "Fallout4.ini"};
@@ -646,11 +655,18 @@ static std::string SavePath(const char* saveName) {
         }
     }
     if (!local.empty() && local.back() != '\\' && local.back() != '/') local += "\\";
-    return g_myGamesDir + local + saveName + ".fos.mm";
+    return g_myGamesDir + local + saveName + extension;
+}
+
+// The live medium plugins as the text both files hold
+static std::string MediumListText(const MediumTable* t) {
+    std::string text = "MediumMasters 2 " + std::to_string(t->count) + "\n";
+    for (uint32_t i = 0; i < t->count; i++) text += std::string(FileName(t->medium[i])) + "\n";
+    return text + "end\n";
 }
 
 static void WriteSaveMediumList(const char* saveName) {
-    std::string path = SavePath(saveName);
+    std::string path = SavePath(saveName, ".fos.mm");
     MediumTable* t = Table();
     if (t->count == 0) {
         DeleteFileA(path.c_str());
@@ -658,17 +674,16 @@ static void WriteSaveMediumList(const char* saveName) {
     }
     // Written under another name and then moved into place, so a crash or a full disk can't leave half a list
     std::string temp = path + ".tmp";
-    FILE* f = fopen(temp.c_str(), "w");
+    std::string text = MediumListText(t);
+    FILE* f = fopen(temp.c_str(), "wb");
     bool ok = f != nullptr;
     if (f) {
-        ok = fprintf(f, "MediumMasters 2 %u\n", t->count) > 0;
-        for (uint32_t i = 0; i < t->count; i++) ok = fprintf(f, "%s\n", FileName(t->medium[i])) > 0 && ok;
-        ok = fputs("end\n", f) >= 0 && ok;
+        ok = fwrite(text.data(), 1, text.size(), f) == text.size();
         ok = fclose(f) == 0 && ok;
     }
     if (ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
-    Log("ERROR: could not write %s: the save does not record its medium plugins; keep them in this order until the next "
-        "save", path.c_str());
+    Log("ERROR: could not write %s: only F4SE's co-save records this save's medium plugins; keep the .f4se file with it",
+        path.c_str());
     DeleteFileA(temp.c_str());
     // an older save's list under this name would be worse than none
     if (!DeleteFileA(path.c_str()) && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -708,29 +723,84 @@ static bool ParseSaveMediumList(const std::string& text, std::vector<std::string
     return true;
 }
 
+// The list in an F4SE co-save. False if there is none, or it is not complete.
+// Layout (F4SE 0.6.23, Serialization.cpp): header { 'F4SE', format 1, F4SE version, runtime, plugin count }, then per
+// plugin { uid, chunk count, length } and its chunks { type, version, length } with their data.
+static bool ReadCoSaveMediumList(const std::string& path, std::vector<std::string>* names) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    bool found = false;
+    uint32_t header[5], plugin[3], chunk[3];
+    _fseeki64(f, 0, SEEK_END);
+    int64_t size = _ftelli64(f), at = sizeof(header);
+    _fseeki64(f, 0, SEEK_SET);
+    if (fread(header, sizeof(header), 1, f) == 1 && header[0] == 0x45533446 && header[1] == 1) {   // "F4SE"
+        while (!found && at + (int64_t)sizeof(plugin) <= size) {
+            if (_fseeki64(f, at, SEEK_SET) != 0 || fread(plugin, sizeof(plugin), 1, f) != 1) break;
+            at += sizeof(plugin);
+            int64_t end = at + plugin[2];
+            if (end > size) break;
+            if (plugin[0] == kCoSaveUID) {
+                for (uint32_t i = 0; i < plugin[1] && at + (int64_t)sizeof(chunk) <= end; i++) {
+                    if (_fseeki64(f, at, SEEK_SET) != 0 || fread(chunk, sizeof(chunk), 1, f) != 1) break;
+                    at += sizeof(chunk);
+                    if (at + (int64_t)chunk[2] > end) break;
+                    if (chunk[0] == kCoSaveList && chunk[1] == 1 && chunk[2] <= 0x20000) {   // 256 names fit easily
+                        std::string text(chunk[2], '\0');
+                        if (fread(&text[0], 1, text.size(), f) == text.size()) found = ParseSaveMediumList(text, names);
+                        break;
+                    }
+                    at += chunk[2];
+                }
+                break;
+            }
+            at = end;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static bool SameNames(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (_stricmp(a[i].c_str(), b[i].c_str()) != 0) return false;
+    return true;
+}
+
 static void ReadSaveMediumList(const char* saveName) {
     s_saveMediumNames.clear();
     s_haveSaveMediumNames = false;
-    std::string path = SavePath(saveName);
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) {
-        // No medium plugins in that save, or its companion file was not kept: the save's own plugin order is used
-        if (Table()->count != 0)
-            Log("save %s: no list of medium plugins (%s); using the save's own plugin order", saveName, path.c_str());
-        return;
+    std::string path = SavePath(saveName, ".fos.mm");
+    std::vector<std::string> fromFile, fromCoSave;
+    bool haveCoSave = ReadCoSaveMediumList(SavePath(saveName, ".f4se"), &fromCoSave);
+    bool haveFile = false, fileThere = false;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        fileThere = true;
+        std::string text;
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+        bool readOk = ferror(f) == 0;
+        fclose(f);
+        haveFile = readOk && ParseSaveMediumList(text, &fromFile);
+        if (!haveFile) Log("ERROR: save %s: %s is incomplete and is not used", saveName, path.c_str());
     }
-    std::string text;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
-    bool readOk = ferror(f) == 0;
-    fclose(f);
-    if (!readOk || !ParseSaveMediumList(text, &s_saveMediumNames)) {
-        Log("ERROR: save %s: %s is incomplete and is not used; using the save's own plugin order", saveName, path.c_str());
+    if (haveCoSave) {
+        if (haveFile && !SameNames(fromFile, fromCoSave))
+            Log("WARNING: save %s: %s belongs to another save; using the list in the F4SE co-save", saveName, path.c_str());
+        s_saveMediumNames.swap(fromCoSave);
+    } else if (haveFile) {
+        s_saveMediumNames.swap(fromFile);
+    } else {
+        // No medium plugins in that save, or neither file was kept with it: the save's own plugin order is used
+        if (fileThere || Table()->count != 0)
+            Log("save %s: no list of medium plugins (.fos.mm or F4SE co-save); using the save's own plugin order", saveName);
         return;
     }
     s_haveSaveMediumNames = true;
-    Log("save %s: %u medium plugins recorded", saveName, (unsigned)s_saveMediumNames.size());
+    Log("save %s: %u medium plugins recorded (%s)", saveName, (unsigned)s_saveMediumNames.size(),
+        haveCoSave ? "F4SE co-save" : ".fos.mm");
 }
 
 static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
@@ -763,7 +833,7 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
         s_haveSaveMediumNames = false;
         break;
     case F4SEMessagingInterface::kMessage_DeleteGame:
-        if (msg->data) DeleteFileA(SavePath((const char*)msg->data).c_str());
+        if (msg->data) DeleteFileA(SavePath((const char*)msg->data, ".fos.mm").c_str());
         break;
     case F4SEMessagingInterface::kMessage_GameDataReady:
         if (msg->data) Log("data loaded: %u medium plugins", Table()->count);
@@ -1297,17 +1367,37 @@ static void ApplyDeferred() {
 
 // F4SE 0.6.23's serialization interface: version, then 12 function pointers; ResolveFormId is the last.
 struct F4SESerializationInterface {
+    typedef void (*EventCallback)(const F4SESerializationInterface* ser);
     uint32_t version;
-    void* fns[10];                   // SetUniqueID ... ReadRecordData
+    void (*SetUniqueID)(uint32_t plugin, uint32_t uid);
+    void* SetRevertCallback;
+    void (*SetSaveCallback)(uint32_t plugin, EventCallback callback);
+    void* SetLoadCallback;
+    void* SetFormDeleteCallback;
+    bool (*WriteRecord)(uint32_t type, uint32_t version, const void* buf, uint32_t length);
+    void* OpenRecord;
+    void* WriteRecordData;
+    void* GetNextRecordInfo;
+    void* ReadRecordData;
     ResolveHandle_t ResolveHandle;
     ResolveFormId_t ResolveFormId;
 };
 static const uint32_t kInterface_Serialization = 4;
 
-static void WrapF4SEResolveFormId(const F4SEInterface* f4se) {
+// The medium list, in every co-save that has medium plugins
+static void OnF4SESave(const F4SESerializationInterface* ser) {
+    MediumTable* t = Table();
+    if (t->count == 0) return;
+    std::string text = MediumListText(t);
+    if (!ser->WriteRecord(kCoSaveList, 1, text.data(), (uint32_t)text.size()))
+        Log("ERROR: could not write the medium list to the F4SE co-save; keep the .fos.mm file with the save");
+}
+
+static void HookF4SESerialization(const F4SEInterface* f4se, uint32_t plugin) {
     F4SESerializationInterface* ser = (F4SESerializationInterface*)f4se->QueryInterface(kInterface_Serialization);
     if (!ser || ser->version != 1) {
-        Log("WARNING: F4SE serialization interface not found; other plugins' co-save data for medium forms may not survive a reload");
+        Log("WARNING: F4SE serialization interface not found; co-save data for medium forms may not survive a reload, and only the "
+            ".fos.mm file records a save's medium plugins");
         return;
     }
     // Only wrap a pointer that leads into F4SE's own module (the expected layout)
@@ -1335,6 +1425,8 @@ static void WrapF4SEResolveFormId(const F4SEInterface* f4se) {
     if (handleOk) ser->ResolveHandle = &Hook_F4SEResolveHandle;
     VirtualProtect(&ser->ResolveHandle, 2 * sizeof(void*), old, &old);
     Log("wrapped F4SE ResolveFormId%s for medium form IDs", handleOk ? " and ResolveHandle" : "");
+    ser->SetUniqueID(plugin, kCoSaveUID);
+    ser->SetSaveCallback(plugin, &OnF4SESave);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1391,7 +1483,15 @@ __declspec(dllexport) void MM_TestMessage(uint32_t type, void* data) {
 }
 __declspec(dllexport) void MM_TestSetMyGamesDir(const char* dir) { g_myGamesDir = dir; }
 __declspec(dllexport) void MM_TestWriteSaveList(const char* saveName) { WriteSaveMediumList(saveName); }
-// Reads <save>.fos.mm; returns the number of names, or -1 if there is no usable list
+__declspec(dllexport) void MM_TestHookSerialization(const F4SEInterface* f4se, uint32_t plugin) { HookF4SESerialization(f4se, plugin); }
+// Runs the co-save callback with a stand-in for F4SE's WriteRecord
+__declspec(dllexport) void MM_TestF4SESave(bool (*write)(uint32_t, uint32_t, const void*, uint32_t)) {
+    F4SESerializationInterface ser = {};
+    ser.version = 1;
+    ser.WriteRecord = write;
+    OnF4SESave(&ser);
+}
+// Reads the save's list (co-save or .fos.mm); returns the number of names, or -1 if there is no usable list
 __declspec(dllexport) int MM_TestReadSaveList(const char* saveName) {
     ReadSaveMediumList(saveName);
     return s_haveSaveMediumNames ? (int)s_saveMediumNames.size() : -1;
@@ -1405,9 +1505,19 @@ __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_
 
 __declspec(dllexport) bool F4SEPlugin_Load(const F4SEInterface* f4se) {
     OpenLog();
-    Log("MediumMasters %u for Fallout 4 1.10.163", kPluginVersion);
+    Log("MediumMasters %s for Fallout 4 1.10.163", kVersionText);
     g_base = (uintptr_t)GetModuleHandleA(NULL);
-    if (!ApplyPatches()) return true;   // the game runs on without medium support; medium-flagged plugins load as full ones
+    if (!ApplyPatches()) {
+        // The game runs on without medium support and medium-flagged plugins load as full ones, but saves made with medium
+        // plugins would lose those plugins' records, so say it where it will be seen
+        MessageBoxA(NULL,
+                    "MediumMasters could not be installed, so medium plugins will load as full plugins.\n\n"
+                    "Do not load a save made with medium plugins: their records would be lost from it.\n\n"
+                    "Another F4SE plugin has probably changed the same game code. See\n"
+                    "Documents\\My Games\\Fallout4\\F4SE\\MediumMasters.log",
+                    "MediumMasters", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+        return true;
+    }
     s_corePatched = true;
     F4SEMessagingInterface* messaging = (F4SEMessagingInterface*)f4se->QueryInterface(kInterface_Messaging);
     if (messaging) messaging->RegisterListener(g_handle, "F4SE", OnF4SEMessage);
@@ -1415,7 +1525,7 @@ __declspec(dllexport) bool F4SEPlugin_Load(const F4SEInterface* f4se) {
         Log("WARNING: no F4SE messaging; saves will not record the medium load order");
         ApplyDeferred();
     }
-    WrapF4SEResolveFormId(f4se);
+    HookF4SESerialization(f4se, g_handle);
     return true;
 }
 

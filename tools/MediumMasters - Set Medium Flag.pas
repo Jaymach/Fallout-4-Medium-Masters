@@ -11,8 +11,10 @@
   plugin it has already converted, for example after the Creation Kit dropped the flag.
 
   Refused, with nothing changed: a selection that leaves out some of the plugin's own records (a partial selection or a
-  filter), and a plugin that is ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
-  load-order FormID: remove the flag, save, restart xEdit, run again).
+  filter), a plugin that is ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
+  load-order FormID: remove the flag, save, restart xEdit, run again), and a plugin that another loaded plugin injects
+  records into above $FFFF (they would land on other records in game). IDs of records injected at 0001-FFFF are not
+  given to anything else.
   New worldspaces are fine: MediumMasters.dll loads their terrain, precombines and previs for medium plugins.
 
   Who gets a slot, in this order (see Rank):
@@ -180,7 +182,41 @@ var
 begin
 	Result := 0;
 	for i := 0 to RecordCount(Plugin) - 1 do
-		if IsOwnRecord(RecordByIndex(Plugin, i)) then Inc(Result);
+		if IsOwnRecord(RecordByIndex(Plugin, i)) then Result := Result + 1;
+end;
+
+// Records that other loaded plugins inject into this plugin's ID range: their IDs are taken too. Returns how many of them
+// are above FFFF, where a medium plugin has no room for them. Also makes sure xEdit knows what references what: started
+// with Shift held it doesn't, and references would then be left behind (BuildRef does nothing if that is up to date).
+function CheckOtherPlugins: Integer;
+var
+	i, j: Integer;
+	f, r: IInterface;
+	id, top: Cardinal;
+begin
+	Result := 0;
+	BuildRef(Plugin);
+	if All.Count = 0 then Exit;
+	top := GetLoadOrderFormID(ObjectToElement(All.Objects[0])) and $FF000000;
+	for i := 0 to FileCount - 1 do begin
+		f := FileByIndex(i);
+		if Equals(f, Plugin) then Continue;
+		if not HasMaster(f, PluginName) then Continue;
+		BuildRef(f);
+		for j := 0 to RecordCount(f) - 1 do begin
+			r := RecordByIndex(f, j);
+			if not IsInjected(r) then Continue;
+			id := GetLoadOrderFormID(r);
+			if (id and $FF000000) <> top then Continue;       // injected into another master
+			id := id and $FFFFFF;
+			if (id >= 1) and (id <= $FFFF) then Reserve(id)
+			else begin
+				Result := Result + 1;
+				if Result <= 20 then
+					AddMessage('Error: ' + GetFileName(f) + ' injects ' + Name(r) + ' into ' + PluginName + ' at ' + IntToHex(id, 6));
+			end;
+		end;
+	end;
 end;
 
 // Reads the plugin's own FormIDs again: raises MaxUsed to the highest, returns how many are not 0001-FFFF
@@ -196,7 +232,7 @@ begin
 		if not IsOwnRecord(r) then Continue;
 		id := FormID(r) and $FFFFFF;
 		if (id < 1) or (id > $FFFF) then begin
-			Inc(Result);
+			Result := Result + 1;
 			if Result <= 20 then AddMessage('Error: ' + Name(r) + ' still has object ID ' + IntToHex(id, 6));
 		end else if id > MaxUsed then MaxUsed := id;
 	end;
@@ -259,7 +295,8 @@ begin
 	Result := False;
 	OldID := GetLoadOrderFormID(e);
 	NewID := (OldID and $FF000000) or id;
-	holder := RecordByFormID(Plugin, (FixedFormID(e) and $FF000000) or id, False);
+	// True: records injected by other plugins count too
+	holder := RecordByFormID(Plugin, (FixedFormID(e) and $FF000000) or id, True);
 	if Assigned(holder) then begin
 		AddMessage('Error: ' + IntToHex(id, 4) + ' is still taken by ' + Name(holder) + ', so ' + Name(e) + ' was not changed');
 		IsBroken := True; Inc(nErr); Exit;
@@ -313,6 +350,13 @@ begin
 	if All.Count <> nOwn then begin
 		AddMessage('Error: ' + PluginName + ' has ' + IntToStr(nOwn) + ' records of its own but the selection has ' +
 			IntToStr(All.Count) + ', nothing changed. Remove any filter, select the plugin itself and run this again.');
+		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
+		Exit;
+	end;
+	nBad := CheckOtherPlugins;
+	if nBad > 0 then begin
+		AddMessage('Error: ' + IntToStr(nBad) + ' records of other plugins sit in the ID range of ' + PluginName + ' above FFFF, where a medium' +
+			' plugin has no room, nothing changed. Give them IDs of 0001-FFFF first (Change FormID), or leave this plugin as it is.');
 		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
 		Exit;
 	end;

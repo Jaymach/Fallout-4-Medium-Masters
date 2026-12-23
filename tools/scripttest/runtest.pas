@@ -1,0 +1,180 @@
+{$mode delphi}
+// Runs "MediumMasters - Set Medium Flag.pas" on small plugins built in memory. See run.sh.
+program runtest;
+uses SysUtils, Classes, xeditapi, scriptcheck;
+var nPass, nFail: Integer;
+
+procedure Check(const what: string; ok: Boolean);
+begin
+  if ok then begin Inc(nPass); WriteLn('PASS ', what); end
+  else begin Inc(nFail); WriteLn('FAIL ', what); end;
+end;
+
+// As FO4Edit does: every record of the selected plugin, then Finalize. skip: a record left out of the selection
+procedure RunScript(f: TElem; skip: TElem = nil);
+var i: Integer; list: TList;
+begin
+  scriptcheck.Plugin := nil; Messages.Clear;
+  if Initialize <> 0 then Exit;
+  list := TList.Create;
+  for i := 0 to f.Records.Count - 1 do list.Add(f.Records[i]);
+  for i := 0 to list.Count - 1 do
+    if (list[i] <> Pointer(skip)) and (Process(TElem(list[i])) <> 0) then Break;
+  Finalize;
+end;
+
+function Snapshot(f: TElem): string;
+var i, j: Integer; r: TElem;
+begin
+  Result := IntToHex(f.Flags, 8) + ' ' + FloatToStr(f.Version) + ' ' + IntToHex(f.NextID, 6);
+  for i := 0 to f.Records.Count - 1 do begin
+    r := TElem(f.Records[i]); Result := Result + '|' + IntToHex(r.ID, 8) + r.IOVR;
+    for j := 0 to High(r.Refs) do Result := Result + ',' + IntToHex(r.Refs[j], 8);
+  end;
+end;
+
+// Every reference in every file leads to an existing record
+function NoBrokenRefs: Boolean;
+var i, j, k, n: Integer; r: TElem; found: Boolean;
+begin
+  Result := True;
+  for i := 0 to Files.Count - 1 do for j := 0 to TElem(Files[i]).Records.Count - 1 do begin
+    r := TElem(TElem(Files[i]).Records[j]);
+    for k := 0 to High(r.Refs) do begin
+      found := False;
+      for n := 0 to Files.Count - 1 do found := found or (FindRec(TElem(Files[n]), r.Refs[k]) <> nil);
+      if not found then begin WriteLn('  broken reference in ', r.EDID, ' to ', IntToHex(r.Refs[k], 8)); Result := False; end;
+    end;
+  end;
+end;
+
+var
+  fo4, p, d, d2: TElem;
+  kywd, weap, weapHi, clash, info, info2, scol, ovr, ref, dinfo, armo, inj, r: TElem;
+  before, before2, after: string;
+  i: Integer;
+
+procedure Base(version: Double; const masters: array of string);
+begin
+  ResetAll;
+  fo4 := NewFile('Fallout4.esm', [], 1.0);
+  NewRec(fo4, 'WEAP', $00012345, 'VanillaGun', []);
+  p := NewFile('Test Mod.esp', masters, version);
+  NewRec(p, 'TES4', 0, '', []);
+end;
+
+begin
+  ProgramPath := IncludeTrailingPathDelimiter(ParamStr(1));
+
+  // ---- 1. A plugin with everything, and two plugins that depend on it
+  Base(0.95, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $00012345, 'VanillaGun', []);                          // override: not the plugin's own
+  kywd := NewRec(p, 'KYWD', $01000900, 'kw', []);                          // in range, rank 3: gives way to weapons
+  weap := NewRec(p, 'WEAP', $01000801, 'gun', [$01000900, $00012345]);     // in range: keeps its ID
+  weapHi := NewRec(p, 'WEAP', $01010900, 'gunHigh', [$01000801]);          // wants 0900, which the keyword has
+  clash := NewRec(p, 'MISC', $01020801, 'miscClash', [$01010900]);         // wants 0801, taken: moves
+  armo := NewRec(p, 'ARMO', $0101F00D, 'armor', [$01020801]);              // keeps F00D
+  info := NewRec(p, 'INFO', $01030A00, 'line', [$0101F00D]);
+  info2 := NewRec(p, 'INFO', $01030B00, 'lineOwn', []); info2.HasIOVR := True; info2.IOVR := '00ABCDEF';
+  scol := NewRec(p, 'SCOL', $01000A00, 'scol', []);                        // in range: file name uses its ID
+  NewRec(p, 'STAT', $01000123, 'low', []);                                 // below 0800 with an old header
+  p.Flags := 1;
+  d := NewFile('Patch.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.0);
+  NewRec(d, 'TES4', 0, '', []);
+  ovr := NewRec(d, 'WEAP', $01010900, 'gunHigh', [$01000900]);             // override of a record that changes
+  dinfo := NewRec(d, 'INFO', $01030A00, 'line', []);
+  ref := NewRec(d, 'COBJ', $02000800, 'recipe', [$01010900, $01020801]);   // references to changed records
+  inj := NewRec(d, 'KYWD', $01000802, 'injected', []);                     // injected in range: its ID is taken
+  d2 := NewFile('Other.esp', ['Test Mod.esp'], 1.0);
+  d2.RefsBuilt := False;                                                   // as with Shift held at startup
+  r := NewRec(d2, 'FLST', $03000800, 'list', [$01020801, $0101F00D, $01030A00]);
+  NewRec(d2, 'WEAP', $01010900, 'gunHigh', []);                            // a second override of the same record
+  RunScript(p);
+  Check('converted: success message', HasMessage('Success: Test Mod.esp is a medium master'));
+  Check('converted: no errors', not HasMessage('Error'));
+  Check('converted: flags 1 -> 401', p.Flags = $401);
+  Check('converted: header version 1.0', p.Version = 1.0);
+  Check('override of a vanilla record untouched', FindRec(p, $00012345) <> nil);
+  Check('in-range weapon keeps 0801', weap.ID = $01000801);
+  Check('weapon 010900 gets 0900 from the keyword', weapHi.ID = $01000900);
+  Check('keyword moved to a free ID', (kywd.ID <> $01000900) and ((kywd.ID and $FFFFFF) <= $FFFF) and (kywd.ID >= $01000800));
+  Check('clashing misc moved, not to the injected 0802', (clash.ID <> $01000801) and (clash.ID <> $01000802) and ((clash.ID and $FFFFFF) <= $FFFF));
+  Check('armor keeps its last 4 digits', armo.ID = $0100F00D);
+  Check('SCOL in range keeps its ID', scol.ID = $01000A00);
+  Check('static below 0800 with an old header moved to 0800 or above', FindRec(p, $01000123) = nil);
+  Check('INFO: IOVR is the original ID', info.IOVR = '00030A00');
+  Check('INFO renumbered to 0A00''s next free, or kept digits', (info.ID and $FFFFFF) <= $FFFF);
+  Check('INFO with its own IOVR keeps it', info2.IOVR = '00ABCDEF');
+  Check('override of the INFO in the patch has the same IOVR and ID', (dinfo.IOVR = '00030A00') and (dinfo.ID = info.ID));
+  Check('override in the patch follows its record', (ovr.ID = weapHi.ID) and (ovr.Master = weapHi));
+  Check('second override follows too', (weapHi.Overrides.Count = 2) and (FindRec(d2, weapHi.ID) <> nil));
+  Check('injected record untouched', inj.ID = $01000802);
+  Check('reference in the patch updated', (ref.Refs[0] = weapHi.ID) and (ref.Refs[1] = clash.ID));
+  Check('reference in the override updated', ovr.Refs[0] = kywd.ID);
+  Check('references in a plugin without reference info updated', (r.Refs[0] = clash.ID) and (r.Refs[1] = armo.ID) and (r.Refs[2] = info.ID));
+  Check('no broken references anywhere', NoBrokenRefs);
+  Check('Next Object ID is one above the highest', p.NextID = $F00E);
+
+  // ---- 2. Again on the converted plugin, with the flag dropped by the CK
+  p.Flags := 1;
+  before := Snapshot(p); before2 := Snapshot(d) + Snapshot(d2);
+  RunScript(p);
+  p.Flags := p.Flags and not Cardinal($400);
+  Check('second run: only the flag changes', (Snapshot(p) = before) and (Snapshot(d) + Snapshot(d2) = before2));
+  Check('second run: success', HasMessage('Success'));
+
+  // ---- 3. Refusals: nothing may change
+  Base(1.0, ['Fallout4.esm']);
+  weap := NewRec(p, 'WEAP', $01010801, 'a', []); NewRec(p, 'WEAP', $01010802, 'b', []);
+  before := Snapshot(p);
+  RunScript(p, weap);
+  Check('partial selection: refused, nothing changed', HasMessage('nothing changed') and (Snapshot(p) = before));
+  p.ESL := True; RunScript(p);
+  Check('ESL-flagged: refused, nothing changed', HasMessage('is flagged ESL') and (Snapshot(p) = before));
+  p.ESL := False;
+  d := NewFile('Injector.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.0);
+  inj := NewRec(d, 'KYWD', $01020000, 'injHigh', []);
+  RunScript(p);
+  Check('injected above FFFF: refused, nothing changed',
+    HasMessage('Injector.esp injects') and HasMessage('nothing changed') and (Snapshot(p) = before) and (inj.ID = $01020000));
+
+  // An injected record at the very ID a record of the plugin wants
+  Base(1.0, ['Fallout4.esm']);
+  weap := NewRec(p, 'WEAP', $01010801, 'a', []);
+  d := NewFile('Injector.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.0);
+  inj := NewRec(d, 'KYWD', $0100FFFF, 'injTop', []); NewRec(d, 'KYWD', $01000801, 'inj', []);
+  RunScript(p);
+  Check('injected at a wanted ID: the plugin''s record goes elsewhere', HasMessage('Success') and (weap.ID <> $01000801) and (weap.Overrides.Count = 0));
+  Check('injected at FFFF: Next Object ID is 010000', p.NextID = $10000);
+
+  // ---- 4. Limits
+  Base(0.95, ['Fallout4.esm']);
+  for i := 0 to 63487 do NewRec(p, 'KYWD', $01000000 or Cardinal($800 + i), 'k' + IntToStr(i), []);
+  RunScript(p);
+  Check('63,488 records with an old header fit', HasMessage('Success') and (p.NextID = $10000));
+  NewRec(p, 'KYWD', $01010000, 'oneTooMany', []); p.Flags := 0; p.Version := 0.95;
+  before := Snapshot(p);
+  RunScript(p);
+  after := Snapshot(p);
+  Check('63,489 with an old header: refused, nothing changed', HasMessage('no free FormIDs left') and (after = before));
+  p.Version := 1.0;
+  RunScript(p);
+  Check('63,489 with version 1.0: fits below 0800', HasMessage('Success') and (FindRec(p, $01010000) = nil) and (p.Records.Count = 63490));
+
+  // ---- 5. No masters: nothing below 0800
+  Base(1.0, []);
+  NewRec(p, 'KYWD', $01010123, 'lowDigits', []);
+  RunScript(p);
+  Check('no masters: 010123 does not become 0123', HasMessage('Success') and (FindRec(p, $01000123) = nil) and (FindRec(p, $01000800) <> nil));
+
+  // ---- 6. A locked record in another plugin: the plugin is not flagged
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []);
+  d := NewFile('Locked.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.0);
+  NewRec(d, 'COBJ', $02000800, 'lockedRecipe', [$01010801]).Locked := True;
+  RunScript(p);
+  Check('reference that can''t be changed: error, not flagged', HasMessage('Close xEdit without saving') and (p.Flags and $400 = 0));
+
+  WriteLn(nPass, ' passed, ', nFail, ' failed');
+  if nFail > 0 then Halt(1);
+end.
