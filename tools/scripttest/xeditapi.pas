@@ -73,8 +73,10 @@ implementation
 procedure Fail(const s: string); begin raise Exception.Create(s); end;
 function Key(id: Cardinal): string; begin Result := IntToHex(id, 8); end;
 
+var IndexFor: Cardinal; IndexList: TList;   // the last referenced-by list, see RefList
 procedure ResetAll;
 begin
+  IndexList := nil;
   Files := TList.Create; Messages := TStringList.Create;   // the test program is short-lived: nothing is freed
 end;
 
@@ -190,7 +192,6 @@ begin Result := False; for i := 0 to High(r.Refs) do if r.Refs[i] = id then Exit
 procedure BuildRef(e: IInterface);
 begin if e.Kind = ekFile then e.RefsBuilt := True; end;
 
-var IndexFor: Cardinal; IndexList: TList;
 function RefList(e: IInterface): TList;
 var i, j: Integer; f, r: TElem;
 begin

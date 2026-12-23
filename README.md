@@ -26,8 +26,9 @@ That covers most mods too big to ESLify (quest mods, companions and large interi
 eXoFilenameOverride. Load the plugin in FO4Edit with every plugin that uses it as a master, select the plugin itself
 and apply the script. It:
 
-1. refuses ESL-flagged plugins (remove the flag, save, restart FO4Edit, run again), and a selection that leaves out some
-   of the plugin's own records. It also refuses a plugin that another loaded plugin injects records into above FFFF; IDs
+1. refuses `.esl` files, flagged or not (the game always loads them as light plugins), ESL-flagged plugins (remove the
+   flag, save, restart FO4Edit, run again), and a selection that leaves out some of the plugin's own records. It also
+   refuses a plugin that another loaded plugin injects records into above FFFF; IDs
    of records injected at 0001-FFFF are left alone. Plugins with new worldspaces are fine
 2. plans every ID before changing anything: records at 0001-FFFF that a save can know keep their IDs; everyone else
    tries to keep its lower 4 hex digits, by priority (things saves store by ID first, then object mods and static

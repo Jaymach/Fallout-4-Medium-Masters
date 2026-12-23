@@ -11,7 +11,8 @@
   plugin it has already converted, for example after the Creation Kit dropped the flag.
 
   Refused, with nothing changed: a selection that leaves out some of the plugin's own records (a partial selection or a
-  filter), a plugin that is ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
+  filter), an .esl file even without the ESL flag (the game always loads those as light), a plugin that is
+  ESL-flagged (xEdit loads it as a light plugin, where a record above $FFF has no valid
   load-order FormID: remove the flag, save, restart xEdit, run again), and a plugin that another loaded plugin injects
   records into above $FFFF (they would land on other records in game). IDs of records injected at 0001-FFFF are not
   given to anything else.
@@ -261,6 +262,11 @@ begin
 	if not Assigned(Plugin) then begin
 		Plugin := pFile;
 		PluginName := GetFileName(Plugin);
+		if LowerCase(Copy(PluginName, Length(PluginName) - 3, 4)) = '.esl' then begin
+			AddMessage('Error: ' + PluginName + ' is an .esl file, nothing changed. The game always loads .esl files as light plugins,' +
+				' whatever their flags say, so it can not be medium.');
+			Plugin := nil; Result := 1; Exit;
+		end;
 		if GetIsESL(Plugin) then begin
 			AddMessage('Warning: Plugin ' + PluginName + ' is flagged ESL. To make it medium, remove the ESL flag, save,' +
 				' restart xEdit and run this again.');

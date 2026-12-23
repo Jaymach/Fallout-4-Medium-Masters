@@ -132,6 +132,11 @@ begin
   p.ESL := True; RunScript(p);
   Check('ESL-flagged: refused, nothing changed', HasMessage('is flagged ESL') and (Snapshot(p) = before));
   p.ESL := False;
+  p.FileName := 'Test Mod.ESL'; RunScript(p);
+  Check('.esl file without the ESL flag: refused, nothing changed', HasMessage('is an .esl file') and (Snapshot(p) = before));
+  p.ESL := True; RunScript(p);
+  Check('.esl file with the ESL flag: same refusal', HasMessage('is an .esl file') and (Snapshot(p) = before));
+  p.ESL := False; p.FileName := 'Test Mod.esp';
   d := NewFile('Injector.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.0);
   inj := NewRec(d, 'KYWD', $01020000, 'injHigh', []);
   RunScript(p);
@@ -166,6 +171,16 @@ begin
   NewRec(p, 'KYWD', $01010123, 'lowDigits', []);
   RunScript(p);
   Check('no masters: 010123 does not become 0123', HasMessage('Success') and (FindRec(p, $01000123) = nil) and (FindRec(p, $01000800) <> nil));
+
+  // ---- 5b. Only the extension counts, and .esm files are fine
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []); p.FileName := 'My.esl Patch.esp';
+  RunScript(p);
+  Check('.esp with ".esl" inside its name: converted', HasMessage('Success') and (p.Flags = $400));
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []); p.FileName := 'Test Mod.esm'; p.Flags := 1;
+  RunScript(p);
+  Check('.esm: converted', HasMessage('Success') and (p.Flags = $401));
 
   // ---- 6. A locked record in another plugin: the plugin is not flagged
   Base(1.0, ['Fallout4.esm']);
