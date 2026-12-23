@@ -24,6 +24,16 @@ static void FakeCallbackForID(uint32_t id, void* const* cb) { g_vis.cbId = id; g
 static void FakeCallbackForObj(void* obj, void* const* cb) { g_vis.cbObj = obj; g_vis.cbCell = cb[1]; }
 
 static const uintptr_t kBase = 0x140000000ULL;
+// Stand-ins for the .cdx B-tree and the array GetRefrKeys fills: two entries for one key, then the end
+static struct { uint32_t count, added, stored; } g_cdx;
+static bool FakeCdxSeek(void*, void*, const uint64_t*) { return true; }
+static bool FakeCdxNext(void*, void*, uint64_t* entry) {
+    if (g_cdx.count == 2) return false;
+    entry[0] = (0x1234567800ULL & ~0x79ULL) | 6;
+    entry[1] = ((uint64_t)g_cdx.stored << 32) | (0xAA000001 + g_cdx.count++);
+    return true;
+}
+static uint32_t FakeArrayAdd(void*, void*, uint32_t, uint32_t) { return g_cdx.added++; }
 static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
 static int g_fail = 0;
@@ -434,6 +444,38 @@ int main(int argc, char** argv) {
     Check("  CF from cmp r12d, r14d", cf, 1);
     Check("cdx movzx 1 -> mov edx, eax", memcmp((void*)0x140116e97, "\x89\xC2\x90", 3) == 0, 1);
     Check("cdx movzx 2 -> mov edx, eax", memcmp((void*)0x140116f44, "\x89\xC2\x90", 3) == 0, 1);
+
+    // 12b. CDX::GetRefrKeys (0x14035deb0), the game's own code with its B-tree and array helpers replaced. The load task
+    // comes in with the cell's (or, for a preload, the worldspace's) form ID; the function swaps in the cell's object ID
+    // from the .cdx entry, where it is stored as in the plugin: without the medium index.
+    {
+        typedef void (*GetRefrKeys_t)(void*, void*, const uint64_t*, void*);
+        struct Mock { uint64_t va; const void* fn; uint8_t saved[14]; } mocks[3] = {
+            {0x1403694a0, (const void*)&FakeCdxSeek, {}}, {0x140369ab0, (const void*)&FakeCdxNext, {}},
+            {0x141b10d80, (const void*)&FakeArrayAdd, {}}};
+        for (Mock& m : mocks) { memcpy(m.saved, (void*)A(m.va), 14); AbsJmpAt((uint8_t*)A(m.va), m.fn); }
+        static uint8_t task[0x140], cdx[0x60];
+        static uint32_t keys[8];
+        auto cell = [&](uint32_t taskId, uint32_t stored) {
+            memset(task, 0, sizeof(task));
+            memset(keys, 0, sizeof(keys));
+            *(uint32_t**)(task + 0x100) = keys;
+            *(uint32_t*)(task + 0x134) = taskId;
+            g_cdx.count = 0; g_cdx.added = 0; g_cdx.stored = stored;
+            uint64_t key = 0x1234567800ULL;
+            ((GetRefrKeys_t)A(0x14035deb0))(cdx, nullptr, &key, task);
+            return (uint64_t)*(uint32_t*)(task + 0x134);
+        };
+        Check("cdx refr keys: medium cell FD01F00D keeps its medium index", cell(0xFD01F00D, 0x0100F00D), 0xFD01F00D);
+        Check("  both mesh keys read", keys[0] == 0xAA000001 && keys[1] == 0xAA000002 && g_cdx.added == 2, 1);
+        Check("cdx refr keys: preload, worldspace FD010800 -> cell FD01F00D", cell(0xFD010800, 0x0000F00D), 0xFD01F00D);
+        Check("cdx refr keys: medium 00 -> FD00F00D", cell(0xFD000800, 0x0100F00D), 0xFD00F00D);
+        Check("cdx refr keys: medium FF -> FDFFF00D", cell(0xFDFF0800, 0x0100F00D), 0xFDFFF00D);
+        Check("cdx refr keys: full 2A -> 2A12F00D (unchanged)", cell(0x2A000800, 0x0112F00D), 0x2A12F00D);
+        Check("cdx refr keys: Fallout4.esm -> 0001F4DA (unchanged)", cell(0x0000003C, 0x0001F4DA), 0x0001F4DA);
+        Check("cdx refr keys: light -> FE000ABC (unchanged)", cell(0xFE012800, 0x01000ABC), 0xFE000ABC);
+        for (Mock& m : mocks) memcpy((void*)A(m.va), m.saved, 14);
+    }
 
     // 13. Precombined mesh names
     Check("precombine name: medium FD01F00D -> F00D", plid(0xFD01F00D, m2), 0xF00D);

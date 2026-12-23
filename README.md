@@ -154,7 +154,8 @@ code. Without ESLTerrainFix, everything that isn't medium runs the game's origin
 - **Precombined meshes**: folder names use `& 0xFFFF` for medium cells.
 - **Previs (.uvd)** names (3 sites): the same mask for medium cells.
 - **.cdx**: a medium plugin's index is `FD | medium index << 8`, and its keys get the medium index in bits 48-55, so
-  they match the runtime FormIDs.
+  they match the runtime FormIDs. The cell IDs the game reads back from it get their medium index again; up to beta 3
+  they didn't, so only the first medium plugin's precombined meshes in new cells could load.
 
 Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (both default to on; they only affect medium plugins):
 
@@ -203,7 +204,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.3.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+- `release/MediumMasters-1.0.0-beta.4.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).

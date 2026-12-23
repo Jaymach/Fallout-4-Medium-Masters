@@ -26,7 +26,8 @@
 //   - terrain: while the game reloads a cell's LAND (two searches from 0x1403A09E0), the form/group-label check at
 //     0x1401547E0 compares only a medium form's 4-digit object ID
 //   - previs (.uvd) names use a medium cell's 4-digit ID (precombined mesh names already did)
-//   - a medium plugin's .cdx gets FD | medium index, and its keys the medium index in bits 48-55
+//   - a medium plugin's .cdx gets FD | medium index, and its keys the medium index in bits 48-55; cell IDs read from
+//     a .cdx (CDX::GetRefrKeys) keep the medium index, which picks the plugin's precombined mesh folder
 //   - the previs object map (UpdateIDto3DMap) never gets medium form IDs: the engine keys precombined meshes there as
 //     FD000000 | grid | index, so medium IDs would collide with them
 //   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
@@ -87,7 +88,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 3";
+static const char kVersionText[] = "1.0.0 beta 4";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -1184,6 +1185,28 @@ static void ApplyDeferred() {
             PatchRegion(0x14036a263, 0x48, {0x8B, 0xC8}, cave, {}, 0x14036a2ab);   // mov ecx, eax; call; jmp
             Log("precombine lookup patched%s", s_eslPrecombineChained ? " (keeps ESLTerrainFix's light mesh names)" : "");
         }
+    }
+
+    // 1a. BGSCombinedCellGeometryDB::CDX::GetRefrKeys (0x14035deb0) replaces the load task's form ID with the cell's own:
+    // the top byte it had, and the low 24 bits stored in the .cdx, which don't know the medium index. Without this every
+    // medium plugin's precombined meshes would be looked for in the folder of medium plugin 00. FD: keep the top 16 bits
+    // (the stored ID is at most FFFF there); anything else: the original "and ecx, 0FF000000h".
+    if (BytesAt(Addr(0x14035df25), "8b8e34010000") && BytesAt(Addr(0x14035df3d), "81e1000000ff") &&
+        BytesAt(Addr(0x14035df62), "898634010000c6863701000000098e34010000")) {
+        Code c;
+        c.put({0x8B, 0xC1});                             // mov eax, ecx     ; eax is free here
+        c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
+        c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+        c.put({0x75, 0x07});                             // jne other
+        c.put({0x81, 0xE1, 0x00, 0x00, 0xFF, 0xFF});     // and ecx, 0FFFF0000h
+        c.put({0xC3});
+        c.put({0x81, 0xE1, 0x00, 0x00, 0x00, 0xFF});     // other: and ecx, 0FF000000h ; original
+        c.put({0xC3});
+        PatchRegion(0x14035df3d, 6, {}, EmitCave(c), {}, 0);
+        Log("precombine cell IDs from .cdx files patched");
+    } else {
+        Log("ERROR: CDX::GetRefrKeys at 14035DF3D does not match 1.10.163 (another plugin patched it?); precombined meshes "
+            "load for the first medium plugin only");
     }
 
     // 1b. Previs object map (BSPreCulledObjects::UpdateIDto3DMap, 0x142809160). The engine keys its own precombined
