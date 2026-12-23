@@ -12,7 +12,7 @@ typedef bool (*TestPatch_t)(uintptr_t, const char*);
 typedef bool (*TestResolve_t)(uint32_t, uint32_t*);
 typedef uint8_t (*TestCIForIDs_t)(void*);
 typedef bool (*TestIsSmall_t)(void*);
-typedef void (*TestCheck_t)();
+typedef int (*TestCheck_t)();
 typedef void (*TestSetSaveNames_t)(const char* const*, uint32_t);
 
 // Stand-ins for the game's visibility functions (test 16): they record their last call
@@ -674,7 +674,61 @@ int main(int argc, char** argv) {
         Check("co-save: list after another record, 2 names", readList("Test"), 2);
         Check("co-save: FD01F00D -> MediumTwo by name, now FD00F00D", convert(&save, 0xFD01F00D), 0xFD00F00D);
         put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
-        Check("co-save: preferred to a .fos.mm left by another save", readList("Test"), 2);
+        Check("co-save: preferred to a different .fos.mm when the save can't be read", readList("Test"), 2);
+        // The two lists differ: the save's own light-array list decides which one is the save's
+        std::string fos = dir + "Saves\\Test.fos";
+        auto str = [](std::string& o, const std::string& t) {
+            uint16_t n = (uint16_t)t.size();
+            o.append((const char*)&n, 2);
+            o += t;
+        };
+        auto putFos = [&](const std::vector<std::string>& smallNames, uint8_t version = 68, size_t cut = 0) {
+            std::string info(1, '\x02');
+            str(info, "Fallout4.esm");
+            str(info, "FullPlugin.esp");
+            uint16_t n = (uint16_t)smallNames.size();
+            info.append((const char*)&n, 2);
+            for (const std::string& t : smallNames) str(info, t);
+            std::string o = "FO4_SAVEGAME";
+            u32(o, 20); u32(o, 15); u32(o, 1); u32(o, 0);          // header: version, save number, ...
+            u32(o, 4); u32(o, 2);                                  // ... screenshot width and height
+            o.append(4 * 2 * 4, 'p');
+            o += (char)version;
+            str(o, "1.10.163.0");
+            u32(o, (uint32_t)info.size());
+            o += info;
+            o.resize(o.size() - cut);
+            FILE* w = fopen(fos.c_str(), "wb");
+            fwrite(o.data(), 1, o.size(), w);
+            fclose(w);
+        };
+        auto putCo = [&](const char* list) { coSave(other + plugin(kUid, 1, chunk(kList, 1, list))); };
+        const char* oneTwo = "MediumMasters 2 2\nMediumOne.esp\nMediumTwo.esm\nend\n";
+        const char* twoOne = "MediumMasters 2 2\nMediumTwo.esm\nMediumOne.esp\nend\n";
+        // FD00F00D belongs to the first name of the list in use; only MediumTwo.esm is loaded as a medium
+        putCo(oneTwo); put(twoOne);
+        putFos({"LightPlugin.esp", "mediumtwo.esm", "MediumOne.esp"});
+        Check("both lists: an old co-save in the wrong order loses to the .fos.mm", readList("Test") == 2 && convert(&save, 0xFD00F00D) == 0xFD00F00D, 1);
+        putCo(twoOne); put(oneTwo);
+        Check("both lists: an old .fos.mm in the wrong order loses to the co-save", readList("Test") == 2 && convert(&save, 0xFD00F00D) == 0xFD00F00D, 1);
+        putCo("MediumMasters 2 1\nMediumTwo.esm\nend\n"); put(twoOne);
+        Check("both lists: an old co-save without the newest plugin loses", readList("Test"), 2);
+        putCo(twoOne); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        Check("both lists: an old .fos.mm without the newest plugin loses", readList("Test"), 2);
+        putCo(twoOne); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        putFos({"LightPlugin.esp", "MediumTwo.esm"});
+        Check("both lists: an old co-save with a plugin the save doesn't have loses", readList("Test"), 1);
+        putCo("MediumMasters 2 1\nMediumTwo.esm\nend\n"); put("MediumMasters 2 2\nLightPlugin.esp\nMediumTwo.esm\nend\n");
+        Check("both lists: a .fos.mm that also names a plugin that was light in the save loses", readList("Test"), 1);
+        putCo(oneTwo); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        putFos({"LightPlugin.esp"});
+        Check("both lists: neither fits the save -> co-save", readList("Test"), 2);
+        putFos({"MediumTwo.esm"}, 67);
+        Check("both lists: save of an older format -> co-save", readList("Test"), 2);
+        putFos({"MediumTwo.esm"}, 68, 3);
+        Check("both lists: save cut short -> co-save", readList("Test"), 2);
+        DeleteFileA(fos.c_str());
+        put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
         coSave(other);
         Check("co-save: without our record, the .fos.mm is used", readList("Test"), 1);
         DeleteFileA(file.c_str());
@@ -688,6 +742,20 @@ int main(int argc, char** argv) {
         coSave(std::string("\x01\x02\x03", 3));
         Check("co-save: nothing but a stub -> not used", readList("Test"), (uint64_t)-1);
         DeleteFileA(co.c_str());
+        // F4SE's messages with a save name: 4 PreSaveGame, 2 PreLoadGame, 3 PostLoadGame, 6 DeleteGame
+        char saveName[] = "Test";
+        Coll* const kept = *(Coll**)A(0x145a73360);
+        *(Coll**)A(0x145a73360) = &save;
+        DeleteFileA(file.c_str());
+        message(4, saveName);
+        Check("messages: PreSaveGame writes the .fos.mm", exists(file), 1);
+        put("MediumMasters 2 2\nMediumOne.esp\nMediumTwo.esm\nend\n");
+        message(2, saveName);
+        Check("messages: PreLoadGame reads the save's list", convert(&save, 0xFD01F00D), 0xFD00F00D);
+        message(3, nullptr);
+        message(6, saveName);
+        Check("messages: DeleteGame removes the .fos.mm", exists(file), 0);
+        *(Coll**)A(0x145a73360) = kept;
         CreateDirectoryA(temp.c_str(), NULL);   // makes the write fail
         put("MediumOne.esp\r\n");
         writeList("Test");
@@ -715,6 +783,15 @@ int main(int argc, char** argv) {
             void* iface = ((void* (*)())GetProcAddress(fake, "Fake_Interface"))();
             void* fns[10];
             memcpy(fns, ser->fns, sizeof(fns));
+            // Another plugin has replaced ResolveFormId before us: it is left alone, and the co-save list is still written
+            auto f4seResolve = ser->ResolveFormId;
+            bool (*otherResolve)(uint32_t, uint32_t*) = [](uint32_t, uint32_t*) { return false; };
+            ser->ResolveFormId = otherResolve;
+            ((void (*)(void*, uint32_t))GetProcAddress(dll, "MM_TestHookSerialization"))(iface, 5);
+            Check("F4SE interface: ResolveFormId of another plugin is left alone", ser->ResolveFormId == otherResolve, 1);
+            Check("F4SE interface: the co-save list doesn't depend on ResolveFormId", st->savePlugin == 5 && st->uid == 0x4D4D6173, 1);
+            ser->ResolveFormId = f4seResolve;
+            memset(st, 0, sizeof(*st));
             ((void (*)(void*, uint32_t))GetProcAddress(dll, "MM_TestHookSerialization"))(iface, 5);
             Check("F4SE interface: unique ID set for our plugin", st->uid == 0x4D4D6173 && st->uidPlugin == 5, 1);
             Check("F4SE interface: save callback set for our plugin", st->savePlugin, 5);
@@ -734,12 +811,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 17. Integrity check: overwrite one patched byte
-    uint8_t keep = *(uint8_t*)A(0x1403ed60e);
-    *(uint8_t*)A(0x1403ed60e) = 0x90;
-    checkIntact();
-    *(uint8_t*)A(0x1403ed60e) = keep;
-    checkIntact();
+    // 17. Integrity check: overwrite one byte of a core patch, and one of a deferred patch
+    {
+        TestCheck_t warnings = (TestCheck_t)GetProcAddress(dll, "MM_TestWarnings");
+        auto broken = [&](uint64_t va) {
+            uint8_t* at = (uint8_t*)A(va);
+            uint8_t keep = *at;
+            *at ^= 0x55;
+            int n = checkIntact();
+            *at = keep;
+            return n;
+        };
+        Check("integrity: all patches intact", checkIntact(), 0);
+        Check("integrity: an overwritten deferred patch is found", broken(0x14036a263), 1);
+        Check("integrity: it gives no message box", warnings(), 0);
+        if (!geomClash) Check("integrity: an overwritten FaceGeom name site is found", broken(0x1405b9004), 1);
+        Check("integrity: that gives no message box either", warnings(), 0);
+        Check("integrity: an overwritten core patch is found", broken(0x1403ed60e), 1);
+        Check("integrity: it gives a message box", warnings(), 1);
+        Check("integrity: another one is found", broken(0x1401158e3), 1);
+        Check("integrity: only one message box in a session", warnings(), 1);
+        Check("integrity: intact again", checkIntact(), 0);
+    }
 
     printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

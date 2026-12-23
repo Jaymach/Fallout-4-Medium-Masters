@@ -181,7 +181,7 @@ static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patche
 static bool s_warnedFullSlots = false;
 static bool s_warnedMediumLimit = false;
 
-// Names of the medium files of the save being loaded, in that save's medium index order (from <save>.fos.mm)
+// Names of the medium files of the save being loaded, in that save's medium index order (from <save>.f4se or <save>.fos.mm)
 static std::vector<std::string> s_saveMediumNames;
 static bool s_haveSaveMediumNames = false;
 
@@ -452,7 +452,7 @@ static uint32_t __cdecl Hook_PrecombineLocalID(uint32_t formID, TESFile* file) {
     return formID & 0xFFFFFF;
 }
 
-static void CheckPatchesIntact(const char* when);
+static int CheckPatchesIntact(const char* when);
 static void ApplyDeferred();
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -635,13 +635,14 @@ static bool Hook_F4SEResolveHandle(uint64_t handle, uint64_t* handleOut) {
 // one plugin name each, "end". A file that is cut short is not used: a wrong order would give every FD form ID in the save
 // to the wrong plugin. Format 1 (beta 1) has only the names, so a cut between two lines can't be recognised there.
 //
-// The same text is also a record in F4SE's co-save (<save>.f4se), which save managers copy along with the save. On
-// loading, the co-save's list comes first: F4SE replaces the co-save on every save, while a .fos.mm can be left behind
-// from another save of the same name. The co-save is read here as a file, because F4SE only hands out its records after
-// the game has converted the save's form IDs.
+// The same text is also a record in F4SE's co-save (<save>.f4se), which save managers copy along with the save. Either
+// file can be left behind from another save of the same name (a locked or read-only file, a partly restored backup), so
+// when the two differ, the plugin list inside the save itself decides; if it can't, the co-save's list is used. The
+// co-save is read here as a file, because F4SE only hands out its records after the game has converted the save's form IDs.
 
 static const uint32_t kCoSaveUID = 0x4D4D6173;    // 'MMas'
 static const uint32_t kCoSaveList = 0x4D4C5354;   // 'MLST'
+static bool s_coSaveList = false;                 // F4SE calls OnF4SESave on every save
 
 static std::string SavePath(const char* saveName, const char* extension) {
     std::string local = "Saves\\";
@@ -682,8 +683,9 @@ static void WriteSaveMediumList(const char* saveName) {
         ok = fclose(f) == 0 && ok;
     }
     if (ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
-    Log("ERROR: could not write %s: only F4SE's co-save records this save's medium plugins; keep the .f4se file with it",
-        path.c_str());
+    Log("ERROR: could not write %s: %s", path.c_str(),
+        s_coSaveList ? "only F4SE's co-save records this save's medium plugins; keep the .f4se file with it"
+                     : "nothing records this save's medium plugins; keep the medium load order as it is, or save again");
     DeleteFileA(temp.c_str());
     // an older save's list under this name would be worse than none
     if (!DeleteFileA(path.c_str()) && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -768,6 +770,78 @@ static bool SameNames(const std::vector<std::string>& a, const std::vector<std::
     return true;
 }
 
+// The save's own list of light-array plugins (light and medium), in index order. False if the file isn't laid out as
+// expected. Layout (1.10.163, form version 68): "FO4_SAVEGAME", header size, header (its last 8 bytes are the screenshot's
+// width and height), screenshot (4 bytes a pixel), form version (1 byte), game version (string), size of the plugin info,
+// then the full plugins (1-byte count) and the light ones (2-byte count). Strings have a 2-byte length.
+static bool ReadSaveSmallPlugins(const std::string& path, std::vector<std::string>* names) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::string info;
+    char magic[12];
+    uint32_t headerSize = 0, shot[2], infoSize = 0;
+    uint8_t formVersion = 0;
+    uint16_t length = 0;
+    bool ok = fread(magic, sizeof(magic), 1, f) == 1 && memcmp(magic, "FO4_SAVEGAME", sizeof(magic)) == 0 &&
+              fread(&headerSize, 4, 1, f) == 1 && headerSize >= 8 && headerSize <= 0x10000 &&
+              _fseeki64(f, 16 + (int64_t)headerSize - 8, SEEK_SET) == 0 && fread(shot, sizeof(shot), 1, f) == 1 &&
+              shot[0] <= 0x4000 && shot[1] <= 0x4000 && _fseeki64(f, (int64_t)shot[0] * shot[1] * 4, SEEK_CUR) == 0 &&
+              fread(&formVersion, 1, 1, f) == 1 && formVersion >= 68 && fread(&length, 2, 1, f) == 1 && length <= 64 &&
+              _fseeki64(f, length, SEEK_CUR) == 0 && fread(&infoSize, 4, 1, f) == 1 && infoSize >= 3 && infoSize <= 0x200000;
+    if (ok) {
+        info.resize(infoSize);
+        ok = fread(&info[0], 1, infoSize, f) == infoSize;
+    }
+    fclose(f);
+    if (!ok) return false;
+
+    size_t at = 1;
+    auto next = [&](std::string* out) {
+        uint16_t n;
+        if (info.size() - at < 2) return false;
+        memcpy(&n, &info[at], 2);
+        at += 2;
+        if (info.size() - at < n) return false;
+        out->assign(info, at, n);
+        at += n;
+        return true;
+    };
+    std::string name;
+    for (uint32_t i = 0; i < (uint8_t)info[0]; i++)
+        if (!next(&name)) return false;
+    uint16_t count;
+    if (info.size() - at < 2) return false;
+    memcpy(&count, &info[at], 2);
+    at += 2;
+    names->clear();
+    for (uint32_t i = 0; i < count; i++) {
+        if (!next(&name)) return false;
+        names->push_back(name);
+    }
+    return true;
+}
+
+// Whether a list of medium plugins can be the save's: all of them are in the save, in the same order. (The save doesn't
+// say which of its light-array plugins were medium, so more than one list can fit.)
+static bool FitsSave(const std::vector<std::string>& mediums, const std::vector<std::string>& saveSmall) {
+    size_t found = 0;
+    for (const std::string& name : saveSmall)
+        if (found < mediums.size() && _stricmp(name.c_str(), mediums[found].c_str()) == 0) found++;
+    return found == mediums.size();
+}
+
+// The two lists differ: true if the .fos.mm one is the save's
+static bool PreferFileList(const std::vector<std::string>& fromFile, const std::vector<std::string>& fromCoSave,
+                           const std::string& savePath) {
+    std::vector<std::string> saveSmall;
+    if (!ReadSaveSmallPlugins(savePath, &saveSmall) || !FitsSave(fromFile, saveSmall)) return false;
+    if (!FitsSave(fromCoSave, saveSmall)) return true;
+    // Both fit. If the .fos.mm list only continues the other one, it can't be wrong: the indexes they share mean the same
+    // plugins. Otherwise there is no telling, and the co-save's list is used.
+    return fromFile.size() > fromCoSave.size() &&
+           SameNames(std::vector<std::string>(fromFile.begin(), fromFile.begin() + fromCoSave.size()), fromCoSave);
+}
+
 static void ReadSaveMediumList(const char* saveName) {
     s_saveMediumNames.clear();
     s_haveSaveMediumNames = false;
@@ -786,9 +860,12 @@ static void ReadSaveMediumList(const char* saveName) {
         haveFile = readOk && ParseSaveMediumList(text, &fromFile);
         if (!haveFile) Log("ERROR: save %s: %s is incomplete and is not used", saveName, path.c_str());
     }
+    if (haveCoSave && haveFile && !SameNames(fromFile, fromCoSave)) {
+        haveCoSave = !PreferFileList(fromFile, fromCoSave, SavePath(saveName, ".fos"));
+        Log("WARNING: save %s: the medium lists in its .fos.mm and .f4se files differ; one was left by another save of that "
+            "name. Using the one in the %s", saveName, haveCoSave ? "F4SE co-save" : ".fos.mm, which fits the save");
+    }
     if (haveCoSave) {
-        if (haveFile && !SameNames(fromFile, fromCoSave))
-            Log("WARNING: save %s: %s belongs to another save; using the list in the F4SE co-save", saveName, path.c_str());
         s_saveMediumNames.swap(fromCoSave);
     } else if (haveFile) {
         s_saveMediumNames.swap(fromFile);
@@ -868,11 +945,11 @@ static const Site kSites[] = {
     {"SCOL InitItemImpl mask", 0x1402fcea4, "e8d750e3ff84c0740eb9ff0f0000eb0c"},
     {"SCOL BuildCreatedNIFName mask", 0x1402fe880, "e8fb36e3ff84c0740eb9ff0f0000eb0c"},
     {"FaceGen file name mask", 0x1405b5867, "e814c7b7ffb9ffffff00baff0f000084c00f45ca"},
-    {"Response audio mask", 0x140612580, "e8fbf9b1ff84c0b8ff0f0000"},
+    {"Response audio mask", 0x140612580, "e8fbf9b1ff84c0b8ff0f00007505"},
     {"FaceGen tint mask", 0x140693af9, "e882e4a9ffb9ff0f0000bfffffff0084c0"},
-    {"Holotape mask", 0x140b835fc, "e87fe95aff84c0b8ff0f0000"},
-    {"Cell block key mask", 0x1403ae771, "e80a38d8ff84c0b8ff0f0000"},
-    {"Cell sub-block key mask", 0x1403ae801, "e87a37d8ff84c0b8ff0f0000"},
+    {"Holotape mask", 0x140b835fc, "e87fe95aff84c0b8ff0f00007505"},
+    {"Cell block key mask", 0x1403ae771, "e80a38d8ff84c0b8ff0f00007505"},
+    {"Cell sub-block key mask", 0x1403ae801, "e87a37d8ff84c0b8ff0f00007505"},
     {"Collection lookup", 0x140128bb0, "8bc24c8bc1"},
     {"GetCompiledFileForFormID", 0x14011ae30, "488bc18bca"},
     {"ConstructForms GetFileForFormID", 0x140179780, "40534883ec"},
@@ -1061,15 +1138,39 @@ static void PatchRegion(uint64_t va, size_t length, std::initializer_list<uint8_
     WriteBytes(at, v);
 }
 
-static void CheckPatchesIntact(const char* when) {
+static void ShowWarningBox(const char* text) {
+    MessageBoxA(NULL, text, "MediumMasters", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+}
+static void (*s_showWarning)(const char* text) = &ShowWarningBox;   // the test harness counts warnings instead
+
+static size_t s_coreWrites = 0;   // how many of s_written the core patches made; the deferred groups come after them
+static bool s_warnedOverwritten = false;
+
+// Returns the number of patches that are no longer as written. A lost core patch puts saves at risk, so it is also said
+// on screen, once. The FaceGeom name site and the deferred groups only fix how things look.
+static int CheckPatchesIntact(const char* when) {
     int changed = 0;
-    for (const Written& w : s_written)
-        if (memcmp((void*)w.at, w.bytes.data(), w.bytes.size()) != 0) {
-            Log("ERROR (%s): the patch at %llX was overwritten by another plugin; medium plugins are not safe to use",
-                when, (unsigned long long)(w.at - g_base + 0x140000000ULL));
-            changed++;
-        }
+    bool core = false;
+    for (size_t i = 0; i < s_written.size(); i++) {
+        const Written& w = s_written[i];
+        if (memcmp((void*)w.at, w.bytes.data(), w.bytes.size()) == 0) continue;
+        bool isCore = i < s_coreWrites && w.at != Addr(0x1405b9004);
+        Log("ERROR (%s): the patch at %llX was overwritten by another plugin; %s", when,
+            (unsigned long long)(w.at - g_base + 0x140000000ULL),
+            isCore ? "medium plugins are not safe to use" : "that fix may not work for medium plugins");
+        core |= isCore;
+        changed++;
+    }
     if (!changed) Log("patches intact (%s)", when);
+    if (core && !s_warnedOverwritten) {
+        s_warnedOverwritten = true;
+        s_showWarning("Another F4SE plugin has overwritten game code that MediumMasters needs, so medium plugins are not safe to "
+                      "use.\n\n"
+                      "Do not load or make saves with medium plugins: their records could be lost or mixed up.\n\n"
+                      "The places are listed in\n"
+                      "Documents\\My Games\\Fallout4\\F4SE\\MediumMasters.log");
+    }
+    return changed;
 }
 
 static bool ApplyPatches() {
@@ -1130,6 +1231,7 @@ static bool ApplyPatches() {
     void* audioCave = CallCave((void*)&Hook_LiveLookup, {0x48, 0x8B, 0xD8});   // mov rbx, rax
     PatchRegion(0x14061362a, 0x42, {0x8B, 0xC8}, audioCave, {}, 0x14061366c);
 
+    s_coreWrites = s_written.size();
     Log("patched %u core sites; code at %p", (unsigned)(sizeof(kSites) / sizeof(kSites[0])), s_cave);
     return true;
 }
@@ -1393,6 +1495,20 @@ static void OnF4SESave(const F4SESerializationInterface* ser) {
         Log("ERROR: could not write the medium list to the F4SE co-save; keep the .fos.mm file with the save");
 }
 
+// Whether a function is F4SE's own; *owner gets the file name of the module it is in
+static bool IsF4SEFunction(const void* fn, std::string* owner) {
+    HMODULE module = nullptr;
+    char name[MAX_PATH] = {0};
+    *owner = "memory outside any module";
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)fn,
+                            &module) || !module)
+        return false;
+    GetModuleFileNameA(module, name, MAX_PATH);
+    *owner = name;
+    for (char* c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
+    return module != GetModuleHandleA(NULL) && strstr(name, "f4se_1_10_163") != nullptr;
+}
+
 static void HookF4SESerialization(const F4SEInterface* f4se, uint32_t plugin) {
     F4SESerializationInterface* ser = (F4SESerializationInterface*)f4se->QueryInterface(kInterface_Serialization);
     if (!ser || ser->version != 1) {
@@ -1400,23 +1516,23 @@ static void HookF4SESerialization(const F4SEInterface* f4se, uint32_t plugin) {
             ".fos.mm file records a save's medium plugins");
         return;
     }
-    // Only wrap a pointer that leads into F4SE's own module (the expected layout)
-    HMODULE owner = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)ser->ResolveFormId, &owner) || owner == GetModuleHandleA(NULL) || owner == nullptr) {
-        Log("WARNING: F4SE serialization interface has an unexpected layout; not wrapped");
+    // Only use pointers that lead into F4SE's own module (the expected layout). The save callback doesn't depend on who
+    // holds ResolveFormId: another plugin may have wrapped that one before us.
+    std::string owner;
+    if (IsF4SEFunction((const void*)ser->SetUniqueID, &owner) && IsF4SEFunction((const void*)ser->SetSaveCallback, &owner)) {
+        ser->SetUniqueID(plugin, kCoSaveUID);
+        ser->SetSaveCallback(plugin, &OnF4SESave);
+        s_coSaveList = true;
+    } else {
+        Log("WARNING: F4SE's save functions lead to %s, not F4SE; only the .fos.mm file records a save's medium plugins",
+            owner.c_str());
+    }
+    if (!IsF4SEFunction((const void*)ser->ResolveFormId, &owner)) {
+        Log("WARNING: ResolveFormId leads to %s, not F4SE; not wrapped, so co-save data for medium forms may not survive a reload",
+            owner.c_str());
         return;
     }
-    char ownerName[MAX_PATH] = {0};
-    GetModuleFileNameA(owner, ownerName, MAX_PATH);
-    for (char* c = ownerName; *c; c++) *c = (char)tolower((unsigned char)*c);
-    if (!strstr(ownerName, "f4se_1_10_163")) {
-        Log("WARNING: ResolveFormId leads to %s, not F4SE; not wrapped", ownerName);
-        return;
-    }
-    HMODULE handleOwner = nullptr;
-    bool handleOk = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                       (LPCSTR)ser->ResolveHandle, &handleOwner) && handleOwner == owner;
+    bool handleOk = IsF4SEFunction((const void*)ser->ResolveHandle, &owner);
     s_f4seResolveFormId = ser->ResolveFormId;
     if (handleOk) s_f4seResolveHandle = ser->ResolveHandle;
     DWORD old;
@@ -1425,8 +1541,6 @@ static void HookF4SESerialization(const F4SEInterface* f4se, uint32_t plugin) {
     if (handleOk) ser->ResolveHandle = &Hook_F4SEResolveHandle;
     VirtualProtect(&ser->ResolveHandle, 2 * sizeof(void*), old, &old);
     Log("wrapped F4SE ResolveFormId%s for medium form IDs", handleOk ? " and ResolveHandle" : "");
-    ser->SetUniqueID(plugin, kCoSaveUID);
-    ser->SetSaveCallback(plugin, &OnF4SESave);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1452,10 +1566,13 @@ __declspec(dllexport) bool F4SEPlugin_Query(const F4SEInterface* f4se, PluginInf
 }
 
 #ifdef MM_TEST
+static int s_testWarnings = 0;
+__declspec(dllexport) int MM_TestWarnings() { return s_testWarnings; }
 // Test entry: patch an executable image mapped at `base` (the test harness maps Fallout4.exe itself)
 __declspec(dllexport) bool MM_TestPatch(uintptr_t base, const char* logPath) {
     g_log = fopen(logPath, "w");
     g_base = base;
+    s_showWarning = [](const char*) { s_testWarnings++; };
     s_corePatched = ApplyPatches();
     if (s_corePatched) ApplyDeferred();
     return s_corePatched;
@@ -1464,7 +1581,7 @@ __declspec(dllexport) bool MM_TestResolve(uint32_t id, uint32_t* out) { return H
 __declspec(dllexport) bool MM_TestResolveHandle(uint64_t h, uint64_t* out) { return Hook_F4SEResolveHandle(h, out); }
 __declspec(dllexport) uint8_t MM_TestCompileIndexForIDs(TESFile* f) { return Hook_CompileIndexForIDs(f); }
 __declspec(dllexport) bool MM_TestIsSmallForCollection(TESFile* f) { return Hook_IsSmallForCollection(f); }
-__declspec(dllexport) void MM_TestCheckIntact() { CheckPatchesIntact("test"); }
+__declspec(dllexport) int MM_TestCheckIntact() { return CheckPatchesIntact("test"); }
 __declspec(dllexport) void MM_TestSetTerrainScope(bool on) { TlsSetValue(g_tls, on ? (void*)1 : nullptr); }
 __declspec(dllexport) uint32_t MM_TestCdxIndex(TESFile* f) { return Hook_CdxIndex(f); }
 __declspec(dllexport) long MM_TestVisSkipped() { return s_visSkipped ? *s_visSkipped : -1; }
@@ -1496,6 +1613,11 @@ __declspec(dllexport) int MM_TestReadSaveList(const char* saveName) {
     ReadSaveMediumList(saveName);
     return s_haveSaveMediumNames ? (int)s_saveMediumNames.size() : -1;
 }
+// The number of light-array plugins a .fos file lists, or -1 if it can't be read
+__declspec(dllexport) int MM_TestReadSaveSmall(const char* path) {
+    std::vector<std::string> names;
+    return ReadSaveSmallPlugins(path, &names) ? (int)names.size() : -1;
+}
 __declspec(dllexport) long MM_TestLandDynamic() { return s_landDynamic; }
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
@@ -1510,12 +1632,10 @@ __declspec(dllexport) bool F4SEPlugin_Load(const F4SEInterface* f4se) {
     if (!ApplyPatches()) {
         // The game runs on without medium support and medium-flagged plugins load as full ones, but saves made with medium
         // plugins would lose those plugins' records, so say it where it will be seen
-        MessageBoxA(NULL,
-                    "MediumMasters could not be installed, so medium plugins will load as full plugins.\n\n"
-                    "Do not load a save made with medium plugins: their records would be lost from it.\n\n"
-                    "Another F4SE plugin has probably changed the same game code. See\n"
-                    "Documents\\My Games\\Fallout4\\F4SE\\MediumMasters.log",
-                    "MediumMasters", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+        s_showWarning("MediumMasters could not be installed, so medium plugins will load as full plugins.\n\n"
+                      "Do not load a save made with medium plugins: their records would be lost from it.\n\n"
+                      "Another F4SE plugin has probably changed the same game code. See\n"
+                      "Documents\\My Games\\Fallout4\\F4SE\\MediumMasters.log");
         return true;
     }
     s_corePatched = true;
