@@ -64,8 +64,7 @@ The script can be run again on a plugin it has already converted, for example af
 
 ## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
 
-The 22 core sites are all-or-nothing: if any of them differs (another version, or another mod patched the same code),
-the plugin patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
+The 22 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
 FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
 a mismatch there skips only that fix and is logged.
 
@@ -107,13 +106,16 @@ a mismatch there skips only that fix and is logged.
 - **If the core patches can't be installed**, a message box says so at startup: saves made with medium plugins must not
   be loaded then, because their records would be lost.
 - **Integrity check**: once every F4SE plugin has loaded, and again when game data has loaded, the log confirms the
-  patches are still intact. If another plugin has overwritten one, the log reports an error.
+  patches are still intact. If another plugin has overwritten one, the log reports an error; for a core patch, a message
+  box says so too, because saves are at risk.
 - **Saves**: every save records its medium plugins in index order, twice: in F4SE's co-save (`<save>.f4se`) and in a
   `<save>.fos.mm` text file. On load, a medium form ID maps to its plugin by name, so adding, removing or reordering
   medium plugins mid-playthrough is handled. A medium plugin that was removed drops its forms, as any removed plugin
-  does. The co-save's list is used first, so a `.fos.mm` that is missing, or left over from another save of that name,
-  does no harm. An incomplete list is never used. The log says which list was used, and when there is none while a
-  medium plugin is loaded. Saves made with beta 1 or 2 have only the `.fos.mm`, which is still read.
+  does. If one of the two is missing, the other is used. If they differ, one was left over from another save of that name:
+  the one that fits the plugin list inside the save is used, and the co-save's if that doesn't settle it. An incomplete list
+  is never used, except that a beta 1 list cut off between two lines can't be recognised. The log says which list was
+  used, and when there is none while a medium plugin is loaded. Saves made with beta 1 or 2 have only the `.fos.mm`,
+  which is still read.
 - **Plugins that became medium, or stopped being medium, since the save**: form IDs map to the same object ID in the
   plugin's new range. That is the right record as long as the plugin's records kept their object IDs. An ID that doesn't
   fit the new type is dropped, because cutting it would give another record: above FFFF for medium, above FFF for light.
