@@ -64,7 +64,8 @@ The script can be run again on a plugin it has already converted, for example af
 
 ## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
 
-The 22 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
+The 22 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin
+patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
 FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
 a mismatch there skips only that fix and is logged.
 
