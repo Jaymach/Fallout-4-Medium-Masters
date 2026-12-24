@@ -90,7 +90,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 5";
+static const char kVersionText[] = "1.0.0 beta 6";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)

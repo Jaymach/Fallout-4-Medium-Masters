@@ -133,9 +133,14 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
 - **Saves made with medium plugins need this DLL.** Without it those plugins load as full plugins and the save's
   form IDs no longer match.
 - At most 253 full plugins (00-FC). A 254th full plugin would clash with slot FD; the log reports it.
-- **Forms in medium plugins in DLL config files** (Base Object Swapper, Spell Perk Item Distributor, RobCo Patcher and
-  similar): a DLL that adds both index fields to the ID gets the right form. One that uses only the compile index gets a
-  form of medium plugin 00. Which one a given DLL does hasn't been checked, so test before you rely on it.
+- **Forms in medium plugins in DLL config files.** Checked by running the lookup code of these versions outside the game,
+  not in game. Write only the last four digits of the ID (`F00D`, not `FD01F00D`).
+  - Base Object Swapper 1.1.0: works.
+  - Spell Perk Item Distributor 2.0: IDs work. A filter by plugin name matches the records of every medium plugin.
+  - RobCo Patcher 6.0.6: not reliable. IDs resolve to medium plugin 00, and a config file named after a medium plugin is
+    skipped.
+  - Others: a DLL that adds both index fields to the ID gets the right form; one that uses only the compile index gets a
+    form of medium plugin 00.
 - **Plugins that go through the game's lists don't see medium plugins**, because they are in neither. That includes
   two functions F4SE adds to Papyrus, `Game.GetInstalledLightPlugins` and `Game.GetPluginDependencies`, and probably the
   plugin list in crash logs. The game's own `Game.IsPluginInstalled` and `Game.GetFormFromFile` work: they look the
@@ -213,7 +218,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.5.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+- `release/MediumMasters-1.0.0-beta.6.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
