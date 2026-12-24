@@ -30,6 +30,7 @@
 //   - previs (.uvd) names use a medium cell's 4-digit ID (precombined mesh names already did)
 //   - a medium plugin's .cdx gets FD | medium index, and its keys the medium index in bits 48-55; cell IDs read from
 //     a .cdx (CDX::GetRefrKeys) keep the medium index, which picks the plugin's precombined mesh folder
+//   - previs sees a medium plugin's doors open and close
 //   - the previs object map (UpdateIDto3DMap) never gets medium form IDs: the engine keys precombined meshes there as
 //     FD000000 | grid | index, so medium IDs would collide with them
 //   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
@@ -90,7 +91,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 6";
+static const char kVersionText[] = "1.0.0 beta 7";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -1031,6 +1032,7 @@ static const char kPrecombineRegion[] =
 // What ESLTerrainFix 1.2 leaves at its targets (the start of each of its stubs)
 static const char kEslMaskEbpStub[] = "5089e8c1e8183dfe000000";
 static const char kEslMaskEcxStub[] = "5089c8c1e8183dfe000000";
+static const char kEslMaskEdiStub[] = "5089f8c1e8183dfe000000";   // 1.3 and later
 static const char kEslCdxIndexStub[] = "0fb681700300003dfe000000";
 static const char kEslCdxKeyStub[] = "514c89e948c1e908";
 
@@ -1389,6 +1391,36 @@ static void AbsJump(Code& c, uintptr_t target) {
 static bool s_corePatched = false;
 static bool s_deferredDone = false;
 
+// Doors with previs. The game keeps a set of the doors that are open (0x1427b0320 adds and removes them), keyed by
+// FE000000 | (form ID & 0FFFFFFh), and asks it, with the ID stored in the .uvd, whether to close that door's previs gate
+// (0x1427b0800). The stored ID has no medium index, so a medium door was never found there: previs kept treating it as
+// closed. FD: key it by its 4-digit ID. Anything else: ESLTerrainFix's stub (1.3 on), or the original "and edi, 0FFFFFFh".
+static void PatchPrevisDoors() {
+    static const uint64_t kDoorKey = 0x1427b0337;
+    uintptr_t eslEdi = 0;
+    int st = MaskSiteState(kDoorKey, "81e7ffffff00", kEslMaskEdiStub, &eslEdi);
+    if (!st) {
+        Log("ERROR: previs door site %llX matches neither 1.10.163 nor ESLTerrainFix; previs won't see medium doors open",
+            (unsigned long long)kDoorKey);
+        return;
+    }
+    Code c;
+    c.put({0x50});                                   // push rax
+    c.put({0x89, 0xF8});                             // mov eax, edi
+    c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
+    c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    c.put({0x58});                                   // pop rax  (flags kept)
+    c.put({0x75, 0x07});                             // jne other
+    c.put({0x81, 0xE7, 0xFF, 0xFF, 0x00, 0x00});     // and edi, 0FFFFh
+    c.put({0xC3});                                   // ret
+    if (st == 2) AbsJump(c, eslEdi);                 // other: ESLTerrainFix's stub (it returns to the game)
+    else { c.put({0x81, 0xE7, 0xFF, 0xFF, 0xFF, 0x00}); c.put({0xC3}); }   // other: and edi, 0FFFFFFh; ret
+    uint8_t* stub = EmitCave(c);
+    if (!stub) { Log("ERROR: no room for the previs door fix; not installed"); return; }
+    PatchRegion(kDoorKey, 6, {}, stub, {}, 0);
+    Log("medium previs door fix installed%s", st == 2 ? " (chained to ESLTerrainFix for other plugins)" : "");
+}
+
 // The sites ESLTerrainFix may also patch, done once every F4SE plugin has loaded (so it has patched first, if present)
 static void ApplyDeferred() {
     if (!s_corePatched || s_deferredDone) return;
@@ -1559,6 +1591,7 @@ static void ApplyDeferred() {
 
     // 3. Previs names and .cdx
     if (GetSetting("bPrecombinesPrevis", 1) == 0) { Log("medium previs/.cdx fix off (bPrecombinesPrevis=0)"); return; }
+    PatchPrevisDoors();
     static const uint64_t kPrevis[3] = {0x1403be4db, 0x1403be585, 0x1403be645};
     static const uint64_t kCdxCall[2] = {0x140116e8e, 0x140116f3b};
     static const uint64_t kCdxMovzx[2] = {0x140116e97, 0x140116f44};

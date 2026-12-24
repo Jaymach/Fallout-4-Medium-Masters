@@ -173,6 +173,9 @@ code. Without ESLTerrainFix, everything that isn't medium runs the game's origin
 - **.cdx**: a medium plugin's index is `FD | medium index << 8`, and its keys get the medium index in bits 48-55, so
   they match the runtime FormIDs. The cell IDs the game reads back from it get their medium index again; up to beta 3
   they didn't, so only the first medium plugin's precombined meshes in new cells could load.
+- **Doors with previs**: the game keeps a set of open doors, keyed by form ID, and looks a door up there by the ID in the
+  `.uvd`, which has no medium index. A medium door is now filed under its 4-digit ID, so previs sees it open (site
+  0x1427B0337). Up to beta 6 it was never found, and what is behind an open medium door could stay hidden.
 
 Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (both default to on; they only affect medium plugins):
 
@@ -183,7 +186,8 @@ bPrecombinesPrevis=1
 ```
 
 Each group is checked byte for byte on its own: every site must hold either the 1.10.163 bytes or ESLTerrainFix 1.2's
-patch (for terrain also that of ESLTerrainFix 1.0.0, which patched only one of the three sites). If one doesn't, only that group is skipped and the log says so. The log also says whether ESLTerrainFix was
+patch (for terrain also that of ESLTerrainFix 1.0.0, which patched only one of the three sites; the door site, a group of its
+own, is patched by ESLTerrainFix from 1.3 on). If one doesn't, only that group is skipped and the log says so. The log also says whether ESLTerrainFix was
 found and chained to.
 
 For precombines and previs in a medium plugin, generate them in the Creation Kit while it is an ordinary plugin, with
@@ -221,7 +225,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.6.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+- `release/MediumMasters-1.0.0-beta.7.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
@@ -231,13 +235,14 @@ never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000`,
 `f4se_1_10_163_fake.dll` (`-shared`) next to `MediumMasters_test.dll`. Run it on Windows or under Wine:
 
 ```
-harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash|achievements|esl100] [base address]
+harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|esl130|geomclash|visclash|landclash|achievements|esl100] [base address]
 ```
 
 The base address (such as `0x7FF6A0000000`) maps the game somewhere else than at 140000000 and applies its relocations, as
 Windows does. Run `plain` and `esl` that way too: a patch that forgets to relocate an address only fails there.
 
-`plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, and `geomclash`, `visclash` and
+`plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, `esl130` also the door and mesh-owner
+patches of 1.3, and `geomclash`, `visclash` and
 `landclash` simulate another plugin having patched the FaceGen mesh site, a previs map site or the terrain callback site
 first. `achievements` applies the achievements patch of Buffout 4 and Addictol first, `esl100` that of
 ESLTerrainFix 1.0.0. The output folder receives the log

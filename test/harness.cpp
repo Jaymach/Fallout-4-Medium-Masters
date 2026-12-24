@@ -132,14 +132,21 @@ static const uint8_t kEslEbp[] = {0x50,0x89,0xE8,0xC1,0xE8,0x18,0x3D,0xFE,0,0,0,
 static const uint8_t kEslEcx[] = {0x50,0x89,0xC8,0xC1,0xE8,0x18,0x3D,0xFE,0,0,0,0x58,0x75,0x07,0x81,0xE1,0xFF,0x0F,0,0,0xC3,0x81,0xE1,0xFF,0xFF,0xFF,0,0xC3};
 static const uint8_t kEslIdx[] = {0x0F,0xB6,0x81,0x70,0x03,0,0,0x3D,0xFE,0,0,0,0x75,0x0C,0x0F,0xB7,0x91,0x72,0x03,0,0,0xC1,0xE2,0x08,0x09,0xD0,0xC3};
 static const uint8_t kEslKey[] = {0x51,0x4C,0x89,0xE9,0x48,0xC1,0xE9,0x08,0x81,0xE1,0xFF,0x0F,0,0,0x48,0xC1,0xE1,0x2C,0x49,0xC1,0xE5,0x38,0x49,0x09,0xCD,0x59,0x45,0x3B,0xE6,0xC3};
+// 1.3 adds these two (and one in LAND::Attach3D, on code MediumMasters doesn't use): the door key, and the light slot kept in
+// CDX::GetRefrKeys ("esl130" mode)
+static const uint8_t kEslEdi[] = {0x50,0x89,0xF8,0xC1,0xE8,0x18,0x3D,0xFE,0,0,0,0x58,0x75,0x07,0x81,0xE7,0xFF,0x0F,0,0,0xC3,0x81,0xE7,0xFF,0xFF,0xFF,0,0xC3};
+static const uint8_t kEslOwner[] = {0x4C,0x89,0x7C,0x24,0x48,0x89,0xCA,0xC1,0xEA,0x18,0x81,0xFA,0xFE,0,0,0,0x75,0x0E,0x8B,0x96,0x34,0x01,0,0,0x81,0xE2,0,0xF0,0xFF,0,0x09,0xD1,0xC3};
 static uint8_t* g_eslStubs = nullptr;
+// The previs door set hashes its key with this: note the key
+static uint32_t g_doorKey = 0;
+static void FakeDoorHash(uint32_t* out, uint32_t key, uint32_t) { g_doorKey = key; *out = 0; }
 static void AbsJmpAt(uint8_t* p, const void* to) { uint8_t j[6] = {0xFF,0x25,0,0,0,0}; memcpy(p, j, 6); uint64_t t = (uint64_t)to; memcpy(p + 6, &t, 8); }
 static void CallAt(uint64_t va, const void* to, int len) {
     uint8_t* p = (uint8_t*)A(va); p[0] = 0xE8;
     int32_t d = (int32_t)((intptr_t)to - (intptr_t)(p + 5)); memcpy(p + 1, &d, 4);
     for (int i = 5; i < len; i++) p[i] = 0x90;
 }
-static bool ApplyEslTerrainFix(uintptr_t imageEnd) {
+static bool ApplyEslTerrainFix(uintptr_t imageEnd, bool v130) {
     for (uintptr_t a = (imageEnd + 0xFFFF) & ~(uintptr_t)0xFFFF; a < imageEnd + 0x10000000; a += 0x10000)
         if ((g_eslStubs = (uint8_t*)VirtualAlloc((void*)a, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))) break;
     if (!g_eslStubs) return false;
@@ -157,6 +164,12 @@ static bool ApplyEslTerrainFix(uintptr_t imageEnd) {
     for (uint64_t va : {0x140116e8eULL, 0x140116f3bULL}) CallAt(va, g_eslStubs + 0xC0, 5);
     for (uint64_t va : {0x140116e97ULL, 0x140116f44ULL}) memcpy((void*)A(va), "\x89\xC2\x90", 3);
     CallAt(0x14036e0e0, g_eslStubs + 0x100, 7);
+    if (v130) {
+        memcpy(g_eslStubs + 0x140, kEslOwner, sizeof(kEslOwner));
+        memcpy(g_eslStubs + 0x180, kEslEdi, sizeof(kEslEdi));
+        CallAt(0x14035df4b, g_eslStubs + 0x140, 5);
+        CallAt(0x1427b0337, g_eslStubs + 0x180, 6);
+    }
     return true;
 }
 
@@ -221,7 +234,8 @@ int main(int argc, char** argv) {
         printf("relocated: %zu addresses\n", n);
     }
     printf("mapped %s (%zu bytes) at %p\n", argv[1], imageSize, img);
-    const bool esl = argc > 4 && strcmp(argv[4], "esl") == 0;
+    const bool esl130 = argc > 4 && strcmp(argv[4], "esl130") == 0;
+    const bool esl = esl130 || (argc > 4 && strcmp(argv[4], "esl") == 0);
     const bool esl100 = argc > 4 && strcmp(argv[4], "esl100") == 0;
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
@@ -236,8 +250,8 @@ int main(int argc, char** argv) {
     if (visClash) { *(uint8_t*)A(0x140405a9d) = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
     if (geomClash) { *(uint8_t*)A(0x1405b900d) = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
     if (esl) {
-        if (!ApplyEslTerrainFix(g_base + imageSize)) { printf("cannot place ESLTerrainFix stubs\n"); return 2; }
-        printf("mode: ESLTerrainFix 1.2 patched first\n");
+        if (!ApplyEslTerrainFix(g_base + imageSize, esl130)) { printf("cannot place ESLTerrainFix stubs\n"); return 2; }
+        printf("mode: ESLTerrainFix 1.%d patched first\n", esl130 ? 3 : 2);
     } else if (esl100) {
         AbsJmpAt((uint8_t*)A(0x1401547e0), (void*)&Esl100Label);
         printf("mode: ESLTerrainFix 1.0.0 patched first\n");
@@ -894,6 +908,24 @@ int main(int argc, char** argv) {
     Check("previs: full 2A00ABCD -> 00ABCD", ecxThunk(0x2A00ABCD, previs), 0x00ABCD);
     Check("previs: full 0001F4DA -> 01F4DA", ecxThunk(0x0001F4DA, previs), 0x01F4DA);
 
+    // 11b. Previs doors, with the game's own functions: an open door is filed (0x1427b0320) under the key that the lookup by
+    // the .uvd's ID (0x1427b0800) uses, where the ID is as in the plugin, without the medium index
+    {
+        uint8_t saved[14];
+        memcpy(saved, (void*)A(0x141b107a0), 14);
+        AbsJmpAt((uint8_t*)A(0x141b107a0), (void*)&FakeDoorHash);
+        auto filed = [](uint32_t id) { g_doorKey = 0; ((void (*)(uint32_t, uint8_t))A(0x1427b0320))(id, 1); return g_doorKey; };
+        auto asked = [](uint32_t id) { g_doorKey = 0; ((bool (*)(uint32_t))A(0x1427b0800))(id); return g_doorKey; };
+        Check("previs door: medium FD01F00D is found by the .uvd's 0100F00D", filed(0xFD01F00D), asked(0x0100F00D));
+        Check("  its key", filed(0xFD01F00D), 0xFE00F00D);
+        Check("previs door: medium FD00F00D (first medium)", filed(0xFD00F00D), 0xFE00F00D);
+        Check("previs door: full 2A01ABCD as before", filed(0x2A01ABCD), asked(0x0101ABCD));
+        Check("previs door: vanilla 0001F4DA as before", filed(0x0001F4DA), 0xFE01F4DA);
+        Check(esl130 ? "previs door: light FE012ABC -> ABC (ESLTerrainFix 1.3)" : "previs door: light FE012ABC unchanged",
+              filed(0xFE012ABC), esl130 ? 0xFE000ABC : 0xFE012ABC);
+        memcpy((void*)A(0x141b107a0), saved, 14);
+    }
+
     // 12. .cdx index and key
     Check("cdx index: medium 00 -> 0FD", cdxIndex(m2), 0x0FD);
     *(uint16_t*)(light->b + 0x372) = 0x012;
@@ -943,7 +975,8 @@ int main(int argc, char** argv) {
         Check("cdx refr keys: medium FF -> FDFFF00D", cell(0xFDFF0800, 0x0100F00D), 0xFDFFF00D);
         Check("cdx refr keys: full 2A -> 2A12F00D (unchanged)", cell(0x2A000800, 0x0112F00D), 0x2A12F00D);
         Check("cdx refr keys: Fallout4.esm -> 0001F4DA (unchanged)", cell(0x0000003C, 0x0001F4DA), 0x0001F4DA);
-        Check("cdx refr keys: light -> FE000ABC (unchanged)", cell(0xFE012800, 0x01000ABC), 0xFE000ABC);
+        Check(esl130 ? "cdx refr keys: light keeps its slot (ESLTerrainFix 1.3)" : "cdx refr keys: light -> FE000ABC (unchanged)",
+              cell(0xFE012800, 0x01000ABC), esl130 ? 0xFE012ABC : 0xFE000ABC);
         for (Mock& m : mocks) memcpy((void*)A(m.va), m.saved, 14);
     }
 
