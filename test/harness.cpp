@@ -219,6 +219,12 @@ int main(int argc, char** argv) {
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
     const bool landClash = argc > 4 && strcmp(argv[4], "landclash") == 0;
+    const bool achievements = argc > 4 && strcmp(argv[4], "achievements") == 0;
+    if (achievements) {   // as Buffout 4 and Addictol do it: xor rax,rax; ret; int3 over the rest of the function
+        memset((void*)A(0x140117d00), 0xCC, 0x73);
+        memcpy((void*)A(0x140117d00), "\x48\x31\xC0\xC3", 4);
+        printf("mode: an achievements patch replaced CheckModsLoaded first\n");
+    }
     if (landClash) { *(uint8_t*)A(0x1403a1a59) = 0x90; printf("mode: another plugin changed the terrain callback site first\n"); }
     if (visClash) { *(uint8_t*)A(0x140405a9d) = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
     if (geomClash) { *(uint8_t*)A(0x1405b900d) = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
@@ -465,7 +471,8 @@ int main(int argc, char** argv) {
         Check("the light array itself is unchanged", live->ssize == 2 && live->small == smalls, 1);
         // TESDataHandler::CheckModsLoaded, with only official full and light plugins
         with({{0x1401204b0, (const void*)&FakeForEach, {}}},
-             [&] { Check("mods loaded: a medium plugin counts", ((bool (*)(void*, bool))A(0x140117d00))(dh, false), 1); });
+             [&] { Check(achievements ? "mods loaded: the achievements patch still says no" : "mods loaded: a medium plugin counts",
+                         ((bool (*)(void*, bool))A(0x140117d00))(dh, false), achievements ? 0 : 1); });
 
         // Papyrus Game.IsPluginInstalled and Game.GetFormFromFile, the game's own code. Only the string, the lookup by name
         // in the list of all plugins and the form table are replaced
