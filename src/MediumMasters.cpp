@@ -19,8 +19,9 @@
 //     map by plugin name when the medium load order changes. IDs of plugins that were full or light in the save and
 //     are medium now (or the other way round) keep their object ID in the plugin's new range
 //   - F4SE's ResolveFormId and ResolveHandle, for co-save data, map the same way
-// Every patch site is compared byte for byte with the 1.10.163 executable first. If any of the 22 core sites differs,
-// nothing is patched; the FaceGeom name site and the deferred groups are checked on their own and skip only themselves.
+// Every patch site is compared byte for byte with the 1.10.163 executable first. If any of the 31 core sites differs,
+// nothing is patched; the FaceGeom name site, CheckModsLoaded and the deferred groups are checked on their own and skip
+// only themselves.
 //
 // Terrain, precombines and previs for medium plugins (the medium half of ESLTerrainFix; light plugins are left to
 // ESLTerrainFix.dll, which can stay installed - where it has patched a site first, MediumMasters chains to it):
@@ -1000,7 +1001,6 @@ static const Site kSites[] = {
     {"CompileFiles: open files", 0x140116fab, "8b85e80f0000"},
     {"ClearData", 0x1401179fe, "4d8daec00f0000"},
     {"RemoveListFile", 0x1401155c6, "488d8dc00f0000"},
-    {"CheckModsLoaded", 0x140117d64, "0fb6442438"},
     {"SavePluginList", 0x140cdf58d, "488b3decfabe04"},
     {"FormStreamer WriteHeader", 0x14030bbc2, "488b1db7345c05"},
     {"Thread clone page cache", 0x140132cd0, "e8fb2ea201"},
@@ -1217,6 +1217,11 @@ static int CheckPatchesIntact(const char* when) {
     for (size_t i = 0; i < s_written.size(); i++) {
         const Written& w = s_written[i];
         if (memcmp((void*)w.at, w.bytes.data(), w.bytes.size()) == 0) continue;
+        if (w.at == Addr(0x140117d64)) {   // an achievements patch that ran later: as harmless as one that ran first
+            Log("(%s) CheckModsLoaded was changed by another plugin, such as an achievements patch; medium plugins work normally",
+                when);
+            continue;
+        }
         bool isCore = i < s_coreWrites && w.at != Addr(0x1405b9004);
         Log("ERROR (%s): the patch at %llX was overwritten by another plugin; %s", when,
             (unsigned long long)(w.at - g_base + 0x140000000ULL),
@@ -1284,9 +1289,15 @@ static void PatchMediumList() {
     PatchRegion(0x1401155c6, 7, {},
                 FrameCave((void*)&Hook_RemoveMedium, {0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x89, 0xF1},
                           {0x48, 0x8B, 0x54, 0x24, 0x20}, {0x48, 0x8D, 0x8D, 0xC0, 0x0F, 0x00, 0x00}), {}, 0);
-    // CheckModsLoaded: result = [rsp+38h] (here 8 further up) or any medium
-    PatchRegion(0x140117d64, 5, {},
-                FrameCave((void*)&Hook_AnyMedium, {}, {}, {0x0F, 0xB6, 0xC0, 0x0F, 0xB6, 0x4C, 0x24, 0x40, 0x09, 0xC8}), {}, 0);
+    // CheckModsLoaded: result = [rsp+38h] (here 8 further up) or any medium. Checked on its own: the achievement patches of
+    // Buffout 4 and Addictol overwrite the whole function so that it always says no, and then there is nothing to add
+    if (BytesAt(Addr(0x140117d64), "0fb6442438"))
+        PatchRegion(0x140117d64, 5, {},
+                    FrameCave((void*)&Hook_AnyMedium, {}, {},
+                              {0x0F, 0xB6, 0xC0, 0x0F, 0xB6, 0x4C, 0x24, 0x40, 0x09, 0xC8}), {}, 0);
+    else
+        Log("CheckModsLoaded was already changed by another plugin, such as Buffout 4's or Addictol's achievements patch; "
+            "left as it is (medium plugins work normally)");
     // SavePluginList: rdi, FormStreamer WriteHeader: rbx (rcx and rdx in use there) = the TESDataHandler to read from
     PatchRegion(0x140cdf58d, 7, {}, FrameCave((void*)&Hook_SaveListView, {}, {}, {0x48, 0x89, 0xC7}), {}, 0);
     {

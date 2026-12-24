@@ -64,16 +64,17 @@ The script can be run again on a plugin it has already converted, for example af
 
 ## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
 
-The 32 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin
+The 31 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin
 patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
-FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
-a mismatch there skips only that fix and is logged.
+FaceGen mesh-name site, the check whether any mod is loaded and the deferred groups (precombine lookup, terrain, previs
+and .cdx) are checked on their own: a mismatch there skips only that fix and is logged.
 
 - **Header read** (`TESFile::LoadTESInfo`): keeps the 0x400 flag, which the engine would otherwise throw away.
 - **Load order** (`CompileFiles` twice, `AddCompiledFile`, `HotLoadPlugin`): medium plugins go in a list of their own,
   256 long, and take no place among the full or the light plugins. The engine's loops over its own two lists include the
   medium ones where that matters: opening the files (`CompileFiles`), emptying the lists for a reload (`ClearData`),
-  deleting one (`RemoveListFile`) and the check whether any mod is loaded (`CheckModsLoaded`).
+  deleting one (`RemoveListFile`) and the check whether any mod is loaded (`CheckModsLoaded`). Buffout 4 and Addictol
+  replace that last check to keep achievements on; if they have, it is left as they made it.
 - **Index fields**: a medium plugin has compile index `FD` and small index `medium index << 4`, so the usual sum
   `compileIndex << 24 | smallIndex << 12 | ID` gives its real form ID. The game would give all files with index `FD` one
   disk page cache; medium files get none, as light files do.
@@ -222,7 +223,7 @@ never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000`,
 `f4se_1_10_163_fake.dll` (`-shared`) next to `MediumMasters_test.dll`. Run it on Windows or under Wine:
 
 ```
-harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash] [base address]
+harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash|achievements] [base address]
 ```
 
 The base address (such as `0x7FF6A0000000`) maps the game somewhere else than at 140000000 and applies its relocations, as
@@ -230,8 +231,8 @@ Windows does. Run `plain` and `esl` that way too: a patch that forgets to reloca
 
 `plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, and `geomclash`, `visclash` and
 `landclash` simulate another plugin having patched the FaceGen mesh site, a previs map site or the terrain callback site
-first. The output folder receives the log and dumps of the patched game code: keep them private, as they contain game
-code.
+first. `achievements` applies the achievements patch of Buffout 4 and Addictol first. The output folder receives the log
+and dumps of the patched game code: keep them private, as they contain game code.
 
 ## Known issues
 
