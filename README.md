@@ -5,7 +5,7 @@ Starfield-style **medium master** plugins for old-gen Fallout 4 with F4SE 0.6.23
 | | Full plugin | Medium plugin | Light plugin (ESL) |
 |---|---|---|---|
 | Load-order slot | its own (00-FC) | shared slot **FD** | shared slot FE |
-| How many | 253 | **256** | 4096 (minus mediums) |
+| How many | 253 | **256** | 4096 |
 | New records each | ~16 million | **65,535** (object IDs 0001-FFFF) | 4,095 (001-FFF) |
 | Form IDs | `xxyyyyyy` | **`FDxxyyyy`** | `FExxxyyy` |
 | Header flag | none | **TES4 flag 0x400** (Starfield's medium flag) | 0x200 |
@@ -64,20 +64,26 @@ The script can be run again on a plugin it has already converted, for example af
 
 ## What it changes in the game (all checked byte for byte against 1.10.163 before patching)
 
-The 22 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin
+The 32 core sites are all-or-nothing: if any of them differs because another mod patched the same code, the plugin
 patches nothing, says so in a message box and the log, and medium-flagged plugins load as ordinary full plugins. The
 FaceGen mesh-name site and the deferred groups (precombine lookup, terrain, previs and .cdx) are checked on their own:
 a mismatch there skips only that fix and is logged.
 
 - **Header read** (`TESFile::LoadTESInfo`): keeps the 0x400 flag, which the engine would otherwise throw away.
-- **Load order** (`CompileFiles` twice, `AddCompiledFile`, `HotLoadPlugin`): medium plugins go into the engine's
-  light-plugin array, so they load, open and appear in the save's plugin list like light plugins. Each gets the next
-  medium index.
+- **Load order** (`CompileFiles` twice, `AddCompiledFile`, `HotLoadPlugin`): medium plugins go in a list of their own,
+  256 long, and take no place among the full or the light plugins. The engine's loops over its own two lists include the
+  medium ones where that matters: opening the files (`CompileFiles`), closing them (`ClearData`), deleting one
+  (`RemoveListFile`) and the check whether any mod is loaded (`CheckModsLoaded`).
+- **Index fields**: a medium plugin has compile index `FD` and small index `medium index << 4`, so the usual sum
+  `compileIndex << 24 | smallIndex << 12 | ID` gives its real form ID. The game would give all files with index `FD` one
+  disk page cache; medium files get none, as light files do.
+- **Plugin list in saves** (`SavePluginList`, `BGSFormStreamer::WriteHeader`): a save has room for full and light
+  plugins only. The medium ones are written after all the light ones, so light plugins keep their numbers and the save
+  still names every plugin. Saves of beta 4 and older, where they stand between the light ones, still load.
 - **Form IDs** (`TESFile::AdjustFormIDFileIndex`): every load-time form ID goes through this function, and records in
   medium plugins get `FDxxyyyy` there.
-- **New or override reference** (`TESObjectREFR::InitItemImpl`): the engine compares a reference's top byte with
-  its plugin's slot number. Medium plugins keep slot `FE` internally, like light plugins, so each one doesn't get a
-  disk page cache of its own and they can't share one. This check gets `FD` for them instead.
+- **New or override reference** (`TESObjectREFR::InitItemImpl`): the engine compares a reference's top byte with its
+  plugin's slot number, which is `FD` for medium plugins.
 - **Form ID to plugin** (7 places): `FD` IDs find their medium plugin. These are the lookups in:
   - file collections
   - `GetCompiledFileForFormID`
@@ -93,8 +99,8 @@ a mismatch there skips only that fix and is logged.
   - voice-file names
   - holotape text
   - cell grouping keys (2)
-- **Mods-menu reloads**: the medium table is rebuilt from the engine's light array whenever a plugin is added to it.
-  That includes the reload after you change mods in the in-game Mods menu.
+- **Mods-menu reloads**: the medium list is emptied and filled again with the engine's own, also when you change mods in
+  the in-game Mods menu.
 - **F4SE co-saves**: F4SE's `ResolveFormId` and `ResolveHandle` are wrapped so that medium form IDs and object
   handles map by plugin name too. That covers other F4SE plugins' co-save data and F4SE's own: its saved script
   event registrations (remote events, key, control, camera and furniture events) resolve through the same interface
@@ -126,14 +132,12 @@ a mismatch there skips only that fix and is logged.
 - **Saves made with medium plugins need this DLL.** Without it those plugins load as full plugins and the save's
   form IDs no longer match.
 - At most 253 full plugins (00-FC). A 254th full plugin would clash with slot FD; the log reports it.
-- Light and medium plugins share the engine's 4096-entry light array.
-- **Don't reference forms in medium plugins from DLL config files.** Base Object Swapper, Spell Perk Item
-  Distributor, RobCo Patcher, Daytripper and similar mods turn `Plugin|ID` entries into form IDs themselves. For a
-  plugin that isn't light-flagged they use slot number plus ID, which for a medium plugin gives `FE00yyyy`: a record
-  in one of your first 16 light plugins, not the medium one. Keep those config entries pointing at full or light
-  plugins. Their ordinary use, and Papyrus `Game.GetFormFromFile`, are unaffected.
-- **Plugins that list light plugins**, such as SmallFileApi.dll and F4SE's light-plugin Papyrus functions, will list
-  medium plugins as light ones.
+- **Forms in medium plugins in DLL config files** (Base Object Swapper, Spell Perk Item Distributor, RobCo Patcher and
+  similar): a DLL that adds both index fields to the ID gets the right form. One that uses only the compile index gets a
+  form of medium plugin 00. Which one a given DLL does hasn't been checked, so test before you rely on it.
+- **Plugins that go through the game's lists don't see medium plugins**, because they are in neither. That includes
+  F4SE's own `Game.IsPluginInstalled`, `GetInstalledLightPlugins` and `GetPluginDependencies`, and the plugin list in
+  crash logs. `Game.GetFormFromFile` is not affected.
 - **Terrain, precombines and previs** in medium plugins (below) were tested in the emulator and test harness, not yet
   in game with a real medium worldspace mod. That medium objects stay visible when kept out of the previs table, and
   that medium terrain is drawn in a worldspace with previs, is reasoned from the game code, not yet seen in game.
@@ -207,7 +211,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.4.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+- `release/MediumMasters-1.0.0-beta.4.zip`: the last released build, in which medium plugins still share the light list. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).

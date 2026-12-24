@@ -34,6 +34,21 @@ static bool FakeCdxNext(void*, void*, uint64_t* entry) {
     return true;
 }
 static uint32_t FakeArrayAdd(void*, void*, uint32_t, uint32_t) { return g_cdx.added++; }
+// Stand-ins for the save buffer, string array and file functions (test 7)
+static std::string g_list;
+static std::vector<uint8_t> g_buffer;
+static int64_t g_attached;
+struct FakeBuf { uint64_t vt; uint8_t* data; uint32_t cap, size; };
+static void FakeBufCtor(FakeBuf* b) { b->data = g_buffer.data(); b->cap = (uint32_t)g_buffer.size(); b->size = 0; }
+static void FakeBufString(FakeBuf*, const char* s, uint32_t) { g_list += std::string(s) + "|"; }
+static void FakeBufFlush(FakeBuf*, void*) {}
+static void FakeBufDtor(FakeBuf*) {}
+struct FakeFileArray { char** data; uint32_t cap, pad, size; };
+static void FakeArrayNames(FakeFileArray* a, void*) { for (uint32_t i = 0; i < a->size; i++) g_list += std::string(a->data[i] + 0x70) + "|"; }
+static int FakeForEach(void*, void*) { return 1; }
+static bool FakeOpen(char* f, uint32_t, bool) { g_list += std::string(f + 0x70) + "|"; return true; }
+static void FakeClose(char* f) { g_list += std::string(f + 0x70) + "|"; }
+static void FakeAttach(void*, void*, uint32_t index) { g_attached = index & 0xFF; }
 static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
 static int g_fail = 0;
@@ -183,19 +198,34 @@ int main(int argc, char** argv) {
     FILE* o = fopen(dump.c_str(), "wb");
     fwrite(img + 0x1000, 1, 0x2c0b000, o); fclose(o);
 
-    // Fake load order: full A in slot 03, light L at light position 0, medium M1 at 1, medium M2 at 2
+    // Fake load order: full A in slot 03, light L at light position 0, medium M1 at 00, medium M2 at 01
     FakeFile* full = MakeFile("FullPlugin.esp", 0x0, 0x03, 0);
     FakeFile* light = MakeFile("LightPlugin.esp", 0x200, 0xFE, 0);
-    FakeFile* m1 = MakeFile("MediumOne.esp", 0x400, 0xFE, 1);
-    FakeFile* m2 = MakeFile("MediumTwo.esm", 0x401, 0xFE, 2);
+    FakeFile* m1 = MakeFile("MediumOne.esp", 0x400, 0xFF, 0);
+    FakeFile* m2 = MakeFile("MediumTwo.esm", 0x401, 0xFF, 0);
 
     uint8_t* dh = (uint8_t*)calloc(1, 0x2000);
     *(uint8_t**)A(0x1458cf080) = dh;
     Coll* live = (Coll*)(dh + 0xfc0);
     void* files[4] = {nullptr, nullptr, nullptr, full};
-    void* smalls[3] = {light, m1, m2};
+    void* smalls[4] = {light};
     live->files = files; live->fsize = 4;
-    live->small = smalls; live->ssize = 3;
+    live->small = smalls; live->ssize = 1;
+    // The game's own TESDataHandler::AddCompiledFile puts the medium files in the medium list, not in its arrays
+    typedef void (*AddCompiled_t)(void*, void*);
+    AddCompiled_t addCompiled = (AddCompiled_t)A(0x1401158c0);
+    typedef uint32_t (*Count_t)();
+    Count_t mediumCount = (Count_t)GetProcAddress(dll, "MM_TestMediumCount");
+    *(uint32_t*)(m1->b + 0x330) = 0x00000999;
+    addCompiled(dh, m1); addCompiled(dh, m2); addCompiled(dh, m1); addCompiled(dh, light);
+    Check("add: 2 mediums listed, each once", mediumCount(), 2);
+    Check("add: the light array still has 1 file, the full one 4", live->ssize == 1 && live->fsize == 4, 1);
+    // compileIndex << 24 | smallIndex << 12 | object ID, as other F4SE plugins put IDs together
+    auto usual = [](FakeFile* f, uint32_t id) { return ((uint32_t)f->b[0x370] << 24) + ((uint32_t)*(uint16_t*)(f->b + 0x372) << 12) + id; };
+    Check("add: index fields give MediumOne FD00F00D", usual(m1, 0xF00D), 0xFD00F00D);
+    Check("add: index fields give MediumTwo FD01F00D", usual(m2, 0xF00D), 0xFD01F00D);
+    Check("add: next object ID gets the index, as in SetCompileIndex", *(uint32_t*)(m1->b + 0x330), 0xFD000999);
+    Check("add: LightPlugin keeps light index 0", light->b[0x370] == 0xFE && *(uint16_t*)(light->b + 0x372) == 0, 1);
 
     // 1. AdjustFormIDFileIndex (0x140131fa0)
     typedef void (*Adjust_t)(void*, uint32_t*);
@@ -341,39 +371,162 @@ int main(int argc, char** argv) {
     setLoading(false);
     Check("F4SE resolve FE002ABC outside a load: left to F4SE", leftToF4SE(0xFE002ABC), 1);
 
-    // 7. Mods-menu reload: the array is cleared and rebuilt as [MediumTwo, LightPlugin]; MediumOne is gone
-    live->ssize = 0;
-    uint32_t probe = 0x01000001;
-    adjust(full, &probe);
-    *(uint16_t*)(m2->b + 0x372) = 0;
-    *(uint16_t*)(light->b + 0x372) = 1;
+    // 7. The engine's loops over its file arrays, at each patched place in the game's own code. Functions they call that
+    // need a running game are replaced for the test.
+    {
+        struct Mock { uint64_t va; const void* fn; uint8_t saved[14]; };
+        auto with = [](std::vector<Mock> mocks, auto run) {
+            for (Mock& m : mocks) { memcpy(m.saved, (void*)A(m.va), 14); AbsJmpAt((uint8_t*)A(m.va), m.fn); }
+            run();
+            for (size_t i = mocks.size(); i-- > 0;) memcpy((void*)A(mocks[i].va), mocks[i].saved, 14);
+        };
+        // BGSSaveLoadGame::SavePluginList: the lists it writes
+        typedef void (*SaveList_t)(void*, void*);
+        FakeFile* light2 = MakeFile("LightTwo.esp", 0x200, 0xFE, 1);
+        smalls[1] = light2; live->ssize = 2;
+        files[0] = files[1] = files[2] = full;
+        g_list.clear(); g_buffer.assign(256, 0);
+        with({{0x140d098b0, (const void*)&FakeBufCtor, {}}, {0x140d09b30, (const void*)&FakeBufString, {}},
+              {0x140d09960, (const void*)&FakeBufFlush, {}}, {0x140d098d0, (const void*)&FakeBufDtor, {}}},
+             [&] { ((SaveList_t)A(0x140cdf570))(nullptr, nullptr); });
+        Check("save list: 4 full plugins, then 4 others", g_buffer[0] == 4 && g_buffer[1] == 4 && g_buffer[2] == 0, 1);
+        Check("save list: lights first, then mediums", g_list == "FullPlugin.esp|FullPlugin.esp|FullPlugin.esp|FullPlugin.esp|"
+              "LightPlugin.esp|LightTwo.esp|MediumOne.esp|MediumTwo.esm|", 1);
+        // BGSFormStreamer::WriteHeader
+        uint8_t stream[0x60] = {};
+        std::vector<uint8_t> out(64);
+        *(uint8_t**)(stream + 0x10) = out.data();
+        g_list.clear();
+        with({{0x14030c280, (const void*)&FakeArrayNames, {}}, {0x14030c360, (const void*)&FakeArrayNames, {}}},
+             [&] { ((void (*)(void*))A(0x14030bb80))(stream); });
+        Check("form stream header: version 2, 4 full, 4 others", out[0] == 2 && out[4] == 4 && out[8] == 4, 1);
+        Check("form stream header: lights first, then mediums", g_list == "FullPlugin.esp|FullPlugin.esp|FullPlugin.esp|FullPlugin.esp|"
+              "LightPlugin.esp|LightTwo.esp|MediumOne.esp|MediumTwo.esm|", 1);
+        Check("the light array itself is unchanged", live->ssize == 2 && live->small == smalls, 1);
+        // TESDataHandler::CheckModsLoaded, with only official full and light plugins
+        with({{0x1401204b0, (const void*)&FakeForEach, {}}},
+             [&] { Check("mods loaded: a medium plugin counts", ((bool (*)(void*, bool))A(0x140117d00))(dh, false), 1); });
+
+        // Sites inside long functions: run the patched instruction with the registers it has there
+        // site(rcx = register block): loads rbp, rsi, r13, r14, rdx, calls the patch code, stores rax, rcx, rdx, r13
+        struct Regs { uint64_t rbp, rsi, r13, r14, rdx, rax, rcx; void* target; } g = {};
+        static const uint8_t th[] = {
+            0x53,0x55,0x56,0x41,0x55,0x41,0x56,                  // push rbx, rbp, rsi, r13, r14 (rsp aligned)
+            0x48,0x89,0xCB,                                      // mov rbx, rcx
+            0x48,0x8B,0x2B, 0x48,0x8B,0x73,0x08,                 // mov rbp,[rbx]; mov rsi,[rbx+8]
+            0x4C,0x8B,0x6B,0x10, 0x4C,0x8B,0x73,0x18,            // mov r13,[rbx+10h]; mov r14,[rbx+18h]
+            0x48,0x8B,0x53,0x20,                                 // mov rdx,[rbx+20h]
+            0xFF,0x53,0x38,                                      // call [rbx+38h]
+            0x48,0x89,0x43,0x28, 0x48,0x89,0x4B,0x30,            // mov [rbx+28h],rax; mov [rbx+30h],rcx
+            0x48,0x89,0x53,0x20, 0x4C,0x89,0x6B,0x10,            // mov [rbx+20h],rdx; mov [rbx+10h],r13
+            0x41,0x5E,0x41,0x5D,0x5E,0x5D,0x5B,0xC3};
+        uint8_t* thunk = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        memcpy(thunk, th, sizeof(th));
+        auto site = [&](uint64_t va) { g.target = CallTarget(va); ((void (*)(Regs*))thunk)(&g); };
+
+        // CompileFiles: every medium file is opened and its record count added
+        *(uint32_t*)(m1->b + 0x32c) = 100; *(uint32_t*)(m2->b + 0x32c) = 20;
+        *(uint32_t*)A(0x1458d3058) = 3;
+        g.rbp = (uint64_t)dh; g.rdx = 0; g_list.clear();
+        with({{0x14012e470, (const void*)&FakeOpen, {}}}, [&] { site(0x140116fab); });
+        Check("CompileFiles: both mediums opened", g_list == "MediumOne.esp|MediumTwo.esm|", 1);
+        Check("CompileFiles: records added (3 + 100 + 20)", *(uint32_t*)A(0x1458d3058), 123);
+        Check("CompileFiles: eax = light count, rdx = 0", g.rax == 2 && g.rdx == 0, 1);
+
+        // Thread clones: no page cache for index FD, all others as before
+        typedef void (*Attach_t)(void*, void*, uint32_t);
+        Attach_t attach = (Attach_t)CallTarget(0x140132cd0);
+        with({{0x141b55bd0, (const void*)&FakeAttach, {}}}, [&] {
+            g_attached = -1; attach(nullptr, nullptr, 0xFD);
+            Check("clone of a medium file: no page cache", (uint32_t)g_attached, (uint32_t)-1);
+            attach(nullptr, nullptr, 0x03);
+            Check("clone of a full file: its page cache", g_attached, 3);
+        });
+        FakeFile* clone = MakeFile("MediumTwo.esm", 0x401, 0xFD, 0x10);
+        { uint32_t id = 0x0100F00D; adjust(clone, &id); Check("clone of MediumTwo: FD01F00D", id, 0xFD01F00D); }
+        FakeFile* slotFD = MakeFile("Full254.esp", 0, 0xFD, 0);
+        { uint32_t id = 0x01012345; adjust(slotFD, &id); Check("a full plugin in slot FD isn't taken for a medium", id, 0xFD012345); }
+
+        // HotLoadPlugin: r13 = file. The code after the call is replaced by returns that tell which way it went
+        uint8_t next[8], after[8];
+        memcpy(next, (void*)A(0x14011c320), 8); memcpy(after, (void*)A(0x14011c3bd), 8);
+        auto hot = [&](FakeFile* f) {
+            static const uint8_t near_[] = {0x0F,0xB6,0xC0,0x41,0x5D,0xC3};              // movzx eax,al; pop r13; ret
+            static const uint8_t far_[] = {0xB8,2,0,0,0,0x41,0x5D,0xC3};                 // mov eax,2; pop r13; ret
+            uint8_t enter[] = {0x41,0x55,0x49,0x89,0xCD,0xFF,0x25,0,0,0,0, 0,0,0,0,0,0,0,0};   // push r13; mov r13,rcx; jmp
+            uint64_t to = A(0x14011c318); memcpy(enter + 11, &to, 8); memcpy(thunk + 0x100, enter, sizeof(enter));
+            memcpy((void*)A(0x14011c320), near_, sizeof(near_)); memcpy((void*)A(0x14011c3bd), far_, sizeof(far_));
+            uint32_t way = ((uint32_t (*)(void*))(thunk + 0x100))(f);
+            memcpy((void*)A(0x14011c320), next, 8); memcpy((void*)A(0x14011c3bd), after, 8);
+            return way;
+        };
+        FakeFile* m3 = MakeFile("MediumThree.esp", 0x400, 0xFF, 0);
+        Check("hot load: a full plugin goes on to the full array", hot(full), 0);
+        Check("hot load: a light plugin goes on to the light array", hot(light), 1);
+        Check("hot load: a medium plugin skips both", hot(m3), 2);
+        Check("hot load: it is medium 02", mediumCount() == 3 && usual(m3, 1) == 0xFD020001, 1);
+
+        // RemoveListFile: rsi = file, rbp = data handler, rdx kept
+        g.rsi = (uint64_t)m1; g.rdx = 0x1234; site(0x1401155c6);
+        Check("remove: rcx = the full array, rdx kept", g.rcx == (uint64_t)live && g.rdx == 0x1234, 1);
+        Check("remove: MediumOne's index has no plugin now", (uintptr_t)collLookup(live, 0xFD00F00D) != (uintptr_t)m1, 1);
+        Check("remove: MediumTwo keeps index 01", (uintptr_t)collLookup(live, 0xFD01F00D), (uintptr_t)m2);
+
+        // ClearData: r14 = data handler, r13 = the full array afterwards. The removed file isn't touched any more
+        g_list.clear(); m1->b[0x370] = 0x77;
+        g.r14 = (uint64_t)dh;
+        with({{0x140133420, (const void*)&FakeClose, {}}}, [&] { site(0x1401179fe); });
+        Check("clear: r13 = the full array", g.r13, (uint64_t)live);
+        Check("clear: the listed mediums closed, not the removed one", g_list == "MediumTwo.esm|MediumThree.esp|", 1);
+        Check("clear: their compile index is cleared", m2->b[0x370] == 0xFF && m3->b[0x370] == 0xFF && m1->b[0x370] == 0x77, 1);
+        Check("clear: no mediums left", mediumCount(), 0);
+        Check("clear: lookup FD01F00D -> none", (uintptr_t)collLookup(live, 0xFD01F00D), 0);
+        with({{0x1401204b0, (const void*)&FakeForEach, {}}},
+             [&] { Check("mods loaded: none without mediums", ((bool (*)(void*, bool))A(0x140117d00))(dh, false), 0); });
+        smalls[1] = nullptr; live->ssize = 1;
+        files[0] = files[1] = files[2] = nullptr;
+    }
+    // Reload in another order, without MediumOne
     m1->b[0x370] = 0xFF;
-    Check("reload: MediumTwo goes in the light array", isSmall(m2), 1);
-    smalls[0] = m2; live->ssize = 1;
-    Check("reload: LightPlugin goes in the light array", isSmall(light), 1);
-    smalls[1] = light; live->ssize = 2;
+    addCompiled(dh, m2);
     { uint32_t id = 0x0100F00D; adjust(m2, &id); Check("reload: MediumTwo is now medium 00 -> FD00F00D", id, 0xFD00F00D); }
-    { uint32_t id = 0x01000ABC; adjust(light, &id); Check("reload: LightPlugin now light 1 -> FE001ABC", id, 0xFE001ABC); }
     Check("reload: lookup FD00F00D -> MediumTwo", (uintptr_t)collLookup(live, 0xFD00F00D), (uintptr_t)m2);
     Check("reload: lookup FD01F00D -> none", (uintptr_t)collLookup(live, 0xFD01F00D), 0);
     { uint32_t id = 0x01000801; adjust(m1, &id); Check("reload: removed MediumOne is no longer medium", id >> 24, 0xFF); }
-    // same array and size, contents changed by adds (each add marks the table out of date)
-    smalls[0] = light; smalls[1] = m2;
-    *(uint16_t*)(light->b + 0x372) = 0; *(uint16_t*)(m2->b + 0x372) = 1;
-    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); live->ssize = 2;
-    { uint32_t id = 0x0100F00D; adjust(m2, &id); Check("reorder in place: MediumTwo still medium 00 -> FD00F00D", id, 0xFD00F00D); }
-    // same array and size again, no medium in it any more: the old table must not answer
-    FakeFile* light2 = MakeFile("LightTwo.esp", 0x200, 0xFE, 1);
-    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(light2); smalls[1] = light2; live->ssize = 2;
-    Check("reload without mediums: lookup FD00F00D -> none", (uintptr_t)collLookup(live, 0xFD00F00D), 0);
-    live->ssize = 0; isSmall(light); live->ssize = 1; isSmall(m2); smalls[1] = m2; live->ssize = 2;
-    Check("reload with MediumTwo back: lookup FD00F00D", (uintptr_t)collLookup(live, 0xFD00F00D), (uintptr_t)m2);
 
     // 8. Medium flag on a plugin whose header has used IDs above FFFF: loads as a full plugin, flag dropped
+    typedef bool (*IsListed_t)(void*, void*);
+    IsListed_t isListed = (IsListed_t)CallTarget(0x1401158d7);
     FakeFile* accidental = MakeFile("OldBigPlugin.esp", 0x400, 0xFF, 0);
     *(uint32_t*)(accidental->b + 0x330) = 0x00123456;
-    Check("accidental medium flag (next ID 123456) -> full plugin", isSmall(accidental), 0);
+    Check("accidental medium flag (next ID 123456): not listed as medium", isListed(live, accidental), 0);
+    Check("accidental medium flag -> full plugin", isSmall(accidental), 0);
     Check("accidental medium flag is cleared", *(uint32_t*)(accidental->b + 0x334) & 0x400, 0);
+    Check("a full plugin that is in the array is listed", isListed(live, full), 1);
+    Check("a light plugin that isn't is not", isListed(live, MakeFile("New.esl", 0x200, 0xFF, 0)), 0);
+    // The limit: 256 mediums, whatever the light array holds
+    {
+        std::vector<FakeFile*> many;
+        for (int i = 1; i < 257; i++) {
+            char name[32]; snprintf(name, sizeof(name), "Many%03d.esp", i);
+            many.push_back(MakeFile(name, 0x400, 0xFF, 0));
+        }
+        int listed = 0;
+        for (FakeFile* f : many) listed += isListed(live, f);
+        Check("limit: 256 mediums fit, the 257th doesn't", listed == 255 && mediumCount() == 256, 1);
+        { uint32_t id = 0x0100FFFF; adjust(many[254], &id); Check("limit: the last one has FDFFxxxx", id, 0xFDFFFFFF); }
+        Check("limit: its index fields give the same", usual(many[254], 0xFFFF), 0xFDFFFFFF);
+        Check("limit: the light array still has 1 file", live->ssize, 1);
+        uint8_t saved[14]; memcpy(saved, (void*)A(0x140133420), 14); AbsJmpAt((uint8_t*)A(0x140133420), (const void*)&FakeClose);
+        // clear through the patched instruction again, then MediumTwo alone as before
+        static const uint8_t cl[] = {0x41,0x56,0x41,0x55,0x48,0x83,0xEC,0x28,0x49,0x89,0xCE,0xFF,0xD2,0x48,0x83,0xC4,0x28,0x41,0x5D,0x41,0x5E,0xC3};
+        uint8_t* p = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        memcpy(p, cl, sizeof(cl));
+        ((void (*)(void*, void*))p)(dh, CallTarget(0x1401179fe));
+        memcpy((void*)A(0x140133420), saved, 14);
+        addCompiled(dh, m2);
+        Check("limit: list cleared and MediumTwo back as medium 00", mediumCount() == 1 && usual(m2, 0) == 0xFD000000, 1);
+    }
 
     // 9. F4SE ResolveHandle wrapper: upper 32 bits kept, form ID part mapped
     typedef bool (*TestResolveHandle_t)(uint64_t, uint64_t*);

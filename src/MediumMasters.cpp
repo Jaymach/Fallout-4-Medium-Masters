@@ -11,7 +11,8 @@
 // its file again; those places are patched:
 //   - TESFile::LoadTESInfo keeps the 0x400 flag (the engine masks header flags to 0x391)
 //   - TESFile::AdjustFormIDFileIndex gives medium records FDxxyyyy (every load-time form ID goes through it)
-//   - the 4 places that put a file in the full or light array also put medium files in the light array
+//   - medium files get a list of their own, outside the full and light arrays: the places that add a file put them there,
+//     and the engine's loops over its arrays (open, close, remove, mods loaded, save list, form stream) include them
 //   - the 9 places that mask a form ID down to the file's own object ID use 0xFFFF for medium files
 //   - the 7 places that go from a form ID back to its file understand FD (4 whole functions, 3 inlined copies)
 //   - saves: a small companion file (<save>.fos.mm) records the medium files in index order, so a save's FD IDs
@@ -88,7 +89,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 4";
+static const char kVersionText[] = "1.0.0 beta 5";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -157,27 +158,24 @@ static void Log(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Medium file tables. They are derived from the engine's light array (TESDataHandler +0xfd8) and nothing else: the
-// medium index of a file is its place among the medium-flagged files in that array, in array order. The table is
-// rebuilt after every add to the array (also on Main::PerformGameReset, when mods change from the in-game Mods
-// menu), into a new table that then replaces the old one, so threads reading the old one never see a half-built one.
-// A file's position in the array is its small index (0x372), which the engine also copies to its per-thread clones.
+// The live list of medium files. Medium files are in neither of the engine's two arrays (full and light): each place
+// that adds a compiled file asks first whether the file is listed already, and those checks (Hook_IsListed) put medium
+// files here instead. A file's medium index is its place in this list, and never changes while the file is loaded.
+// In the file itself the compile index (0x370) is FD and the small index (0x372) is the medium index << 4, so the sum
+// that other plugins use, compileIndex << 24 | smallIndex << 12 | object ID, gives FDmmyyyy. The engine copies both
+// fields to its per-thread clones of a file.
 
 static const uint32_t kMaxMedium = 256;
-static const uint32_t kMaxSmall = 4096;
 
 struct MediumTable {
-    TESFile** smallData;   // the array it was built from
-    uint32_t smallSize;
-    LONG adds;             // s_adds when it was built
-    uint32_t count;
+    volatile uint32_t count;      // raised after the entry is written, so readers on other threads never see an empty one
     TESFile* medium[kMaxMedium];
-    uint16_t posToMedium[kMaxSmall];
 };
-static MediumTable s_emptyTable;
-static MediumTable* volatile s_table = &s_emptyTable;
-static volatile LONG s_adds = 1;   // plugins added to the live arrays so far; a table built at another count is out of date
-static SRWLOCK s_rebuildLock = SRWLOCK_INIT;
+static MediumTable s_live;
+static SRWLOCK s_liveLock = SRWLOCK_INIT;
+// Stands in for a file that was deleted from the in-game mods menu until the reload that follows, so the medium indexes
+// after it stay right
+alignas(16) static uint8_t s_removedFile[0x400];
 static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patched the precombine mesh-name mask
 static bool s_warnedFullSlots = false;
 static bool s_warnedMediumLimit = false;
@@ -194,62 +192,15 @@ static inline bool IsMediumFlagged(TESFile* f) {
 // HEDR's next object ID (TESFile +0x330, low 24 bits; the engine later puts the compile index in the top byte)
 static inline uint32_t NextObjectID(TESFile* f) { return *(uint32_t*)((char*)f + 0x330) & 0xFFFFFF; }
 
-static void BuildTable(MediumTable* t, TESFileCollection* coll) {
-    t->smallData = coll ? coll->smallFiles : nullptr;
-    t->smallSize = coll ? coll->smallSize : 0;
-    t->count = 0;
-    memset(t->medium, 0, sizeof(t->medium));
-    memset(t->posToMedium, 0xFF, sizeof(t->posToMedium));
-    for (uint32_t i = 0; i < t->smallSize && i < kMaxSmall; i++) {
-        TESFile* f = t->smallData[i];
-        if (f && IsMediumFlagged(f) && t->count < kMaxMedium) {
-            t->posToMedium[i] = (uint16_t)t->count;
-            t->medium[t->count++] = f;
-        }
-    }
-}
+static inline MediumTable* Table() { return &s_live; }
 
-static MediumTable* Table() {
-    TESFileCollection* coll = LiveCollection();
-    MediumTable* t = s_table;
-    TESFile** data = coll ? coll->smallFiles : nullptr;
-    uint32_t size = coll ? coll->smallSize : 0;
-    if (t->adds == s_adds && t->smallData == data && t->smallSize == size) return t;
-    AcquireSRWLockExclusive(&s_rebuildLock);
-    t = s_table;
-    if (t->adds != s_adds || t->smallData != data || t->smallSize != size) {
-        // A new table each time; the old one is kept (a few KB per data reload), as other threads may still read it
-        MediumTable* next = (MediumTable*)VirtualAlloc(NULL, sizeof(MediumTable), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!next) {
-            ReleaseSRWLockExclusive(&s_rebuildLock);
-            return t;
-        }
-        next->adds = InterlockedCompareExchange(&s_adds, 0, 0);   // read before the build: an add during it leaves the table out of date
-        BuildTable(next, coll);
-        MemoryBarrier();
-        s_table = next;
-        t = next;
-    }
-    ReleaseSRWLockExclusive(&s_rebuildLock);
-    return t;
-}
-
-// A medium file placed in the live light array: not light-flagged, compile index FE (as light files have: the engine
-// keeps a page cache per compile index other than FE in TESFile::SetCompileIndex, 0x1401304E0, so medium files can't
-// share FD there), and its light-array position holds a medium file.
+// A file in the live medium list, or the engine's per-thread copy of one (same name)
 static inline bool IsActiveMedium(TESFile* f, uint32_t* indexOut) {
-    if (!f) return false;
-    if (FileFlags(f) & kFlag_Light) return false;
-    if (FileCompileIndex(f) != 0xFE) return false;
-    uint16_t pos = FileSmallIndex(f);
-    if (pos >= kMaxSmall) return false;
-    MediumTable* t = Table();
-    uint16_t m = t->posToMedium[pos];
-    if (m >= t->count) return false;
-    // The file at that position must be this one (or, for the engine's per-thread copy of a file, one of that name):
-    // TESDataHandler::RemoveListFile closes up the array without renumbering the files after the gap.
-    TESFile* atPos = t->medium[m];
-    if (atPos != f && _stricmp(FileName(atPos), FileName(f)) != 0) return false;
+    if (!f || FileCompileIndex(f) != 0xFD || (FileFlags(f) & kFlag_Light)) return false;
+    uint32_t m = FileSmallIndex(f) >> 4;
+    if (m >= s_live.count) return false;
+    TESFile* listed = s_live.medium[m];
+    if (listed != f && _stricmp(FileName(listed), FileName(f)) != 0) return false;   // a full plugin in slot FD
     if (indexOut) *indexOut = m;
     return true;
 }
@@ -281,7 +232,8 @@ static void __cdecl Hook_AdjustFormIDFileIndex(TESFile* file, uint32_t* formID) 
     }
 }
 
-// Does this collection hold medium files (any light-array entry flagged medium)?
+// Does this collection hold medium files? The live one has them in the medium list; the lists of a save or a form
+// stream have them among the light files (after them, or between them in saves of beta 4 and older).
 static bool CollectionHasMedium(TESFileCollection* coll) {
     if (coll == LiveCollection()) return Table()->count != 0;
     for (uint32_t i = 0; i < coll->smallSize; i++) {
@@ -387,42 +339,58 @@ static uint32_t __cdecl Hook_SaveConvertFormID(TESFileCollection* saveColl, uint
     return file ? SavedIDToLive(file, formID, wasMedium) : 0;
 }
 
-// Replaces the GetSmallFile call where a file is put in the full or light array (4 sites): medium files go in the
-// light array. The medium table is rebuilt from that array afterwards.
-static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
-    // Every add, not only medium ones: a reload can refill the array at the same address and size with the medium
-    // files at other positions
-    InterlockedIncrement(&s_adds);
-    uint32_t flags = FileFlags(file);
-    if (flags & kFlag_Light) return true;
-    TESFileCollection* coll = LiveCollection();
-    if (!coll) return false;
-    if (IsMediumFlagged(file)) {
+// Puts a medium-flagged file in the medium list. False: it can't be medium and loads as a full plugin.
+static bool AddMedium(TESFile* file) {
+    AcquireSRWLockExclusive(&s_liveLock);
+    uint32_t m = s_live.count;
+    for (uint32_t i = 0; i < m; i++)
+        if (s_live.medium[i] == file) {
+            ReleaseSRWLockExclusive(&s_liveLock);
+            return true;
+        }
+    bool ok = false;
+    if (NextObjectID(file) > 0x10000) {
         // A plugin whose header says it has used object IDs above FFFF can't be medium (its records would be cut and
-        // collide): the flag may be there by accident, so it loads as a full plugin
-        if (NextObjectID(file) > 0x10000) {
-            Log("WARNING: %s has the medium flag but its header's next object ID is %06X (above 010000); it loads as "
-                "a full plugin. If it is meant to be medium, run the FO4Edit script on it again.",
-                FileName(file), NextObjectID(file));
-            FileFlags(file) &= ~kFlag_Medium;
-            return false;
-        }
-        uint32_t mediums = 0;
-        for (uint32_t i = 0; i < coll->smallSize; i++)
-            if (coll->smallFiles[i] && IsMediumFlagged(coll->smallFiles[i])) mediums++;
-        if (mediums >= kMaxMedium) {
-            if (!s_warnedMediumLimit) Log("ERROR: more than 256 medium plugins; %s and later ones load as full plugins", FileName(file));
-            s_warnedMediumLimit = true;
-            return false;
-        }
-        if (coll->smallSize >= kMaxSmall - 1) {
-            Log("ERROR: light/medium array full; %s loads as a full plugin", FileName(file));
-            return false;
-        }
-        Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", mediums, FileName(file), mediums, mediums);
-        return true;
+        // collide): the flag may be there by accident
+        Log("WARNING: %s has the medium flag but its header's next object ID is %06X (above 010000); it loads as "
+            "a full plugin. If it is meant to be medium, run the FO4Edit script on it again.",
+            FileName(file), NextObjectID(file));
+        FileFlags(file) &= ~kFlag_Medium;
+    } else if (m >= kMaxMedium) {
+        if (!s_warnedMediumLimit) Log("ERROR: more than 256 medium plugins; %s and later ones load as full plugins", FileName(file));
+        s_warnedMediumLimit = true;
+    } else {
+        // As TESFile::SetCompileIndex (0x1401304E0), without its last step: that gives each compile index but FE a disk
+        // page cache, which files that share an index can't share
+        uint32_t& next = *(uint32_t*)((char*)file + 0x330);
+        next = (next & 0xFFFFFF) | 0xFD000000;
+        FileCompileIndex(file) = 0xFD;
+        FileSmallIndex(file) = (uint16_t)(m << 4);
+        s_live.medium[m] = file;
+        MemoryBarrier();
+        s_live.count = m + 1;
+        Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", m, FileName(file), m, m);
+        ok = true;
     }
-    if (coll->filesSize >= 0xFD && !s_warnedFullSlots) {
+    ReleaseSRWLockExclusive(&s_liveLock);
+    return ok;
+}
+
+// TESFileCollection::IsInCollection (0x140129850) where a compiled file is about to be added (3 calls). A medium file
+// goes in the medium list here and counts as listed, so the engine doesn't add it to an array of its own.
+static bool __cdecl Hook_IsListed(TESFileCollection* coll, TESFile* file) {
+    for (uint32_t i = 0; i < coll->filesSize; i++)
+        if (coll->files[i] == file) return true;
+    for (uint32_t i = 0; i < coll->smallSize; i++)
+        if (coll->smallFiles[i] == file) return true;
+    return coll == LiveCollection() && IsMediumFlagged(file) && AddMedium(file);
+}
+
+// Replaces the GetSmallFile call where a file is put in the full or light array
+static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
+    if (FileFlags(file) & kFlag_Light) return true;
+    TESFileCollection* coll = LiveCollection();
+    if (coll && coll->filesSize >= 0xFD && !s_warnedFullSlots) {
         Log("ERROR: %s gets full slot %02X or later; with medium masters only 253 full plugins (00-FC) fit, so slot FD "
             "form IDs clash with medium ones", FileName(file), coll->filesSize);
         s_warnedFullSlots = true;
@@ -430,8 +398,81 @@ static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
     return false;
 }
 
+// TESDataHandler::HotLoadPlugin has its own copy of that code: 0 full, 1 light, 2 listed as medium
+static uint32_t __cdecl Hook_HotLoadKind(TESFile* file) {
+    if (IsMediumFlagged(file) && AddMedium(file)) return 2;
+    return Hook_IsSmallForCollection(file) ? 1 : 0;
+}
+
+// What the engine does with every file of its two arrays, for the medium list:
+typedef bool (*FileOpen_t)(TESFile*, uint32_t, bool);   // TESFile::OpenTES          0x14012e470
+typedef void (*FileFn_t)(TESFile*);                     // close 0x140133420, TESFile::ClearCompileIndex 0x140130530
+
+// ... TESDataHandler::CompileFiles opens them and adds up their record counts (0x1458d3058)
+static void __cdecl Hook_OpenMediums() {
+    for (uint32_t i = 0; i < s_live.count; i++) {
+        TESFile* f = s_live.medium[i];
+        if (((FileOpen_t)Addr(0x14012e470))(f, 0, false)) *(uint32_t*)Addr(0x1458d3058) += *(uint32_t*)((char*)f + 0x32c);
+    }
+}
+
+// ... TESDataHandler::ClearData closes them, clears their compile index and empties the arrays
+static void __cdecl Hook_ClearMediums() {
+    AcquireSRWLockExclusive(&s_liveLock);
+    uint32_t count = s_live.count;
+    for (uint32_t i = 0; i < count; i++) {
+        TESFile* f = s_live.medium[i];
+        if ((void*)f == (void*)s_removedFile) continue;
+        ((FileFn_t)Addr(0x140133420))(f);
+        ((FileFn_t)Addr(0x140130530))(f);
+    }
+    s_live.count = 0;
+    ReleaseSRWLockExclusive(&s_liveLock);
+}
+
+// ... TESDataHandler::RemoveListFile takes a file out before it is deleted
+static void __cdecl Hook_RemoveMedium(TESFile* file) {
+    AcquireSRWLockExclusive(&s_liveLock);
+    for (uint32_t i = 0; i < s_live.count; i++)
+        if (s_live.medium[i] == file) s_live.medium[i] = (TESFile*)s_removedFile;
+    ReleaseSRWLockExclusive(&s_liveLock);
+}
+
+// ... TESDataHandler::CheckModsLoaded: is any plugin loaded that isn't official?
+static bool __cdecl Hook_AnyMedium() { return s_live.count != 0; }
+
+// The plugin lists the engine writes to a save (BGSSaveLoadGame::SavePluginList) and to a form stream
+// (BGSFormStreamer::WriteHeader) have full and light plugins only. Both functions get a TESDataHandler pointer whose
+// light array is the light files followed by the medium ones: light files keep the index their form IDs have, and the
+// save's own list still names every plugin. Those functions read nothing else through the pointer.
+struct ListView {
+    std::vector<TESFile*> small;
+    TESFileCollection coll;
+};
+static char* MakeListView(ListView* view) {
+    TESFileCollection* live = LiveCollection();
+    view->small.assign(live->smallFiles, live->smallFiles + live->smallSize);
+    for (uint32_t i = 0; i < s_live.count; i++) view->small.push_back(s_live.medium[i]);
+    view->coll = *live;
+    view->coll.smallFiles = view->small.data();
+    view->coll.smallSize = view->coll.smallCapacity = (uint32_t)view->small.size();
+    return (char*)&view->coll - 0xfc0;
+}
+static ListView s_saveView, s_streamView;
+static char* __cdecl Hook_SaveListView() { return MakeListView(&s_saveView); }
+static char* __cdecl Hook_StreamListView() { return MakeListView(&s_streamView); }
+
+// The page cache step of TESFile::GetThreadSafeFileForThread, which clones a file for another thread: not for medium
+// files (see AddMedium). A full plugin can only have FD if there are 254 of them.
+typedef void (*AttachCache_t)(void* stream, void* cache, uint32_t index);   // 0x141b55bd0
+static void __cdecl Hook_AttachCache(void* stream, void* cache, uint32_t index) {
+    TESFileCollection* coll = LiveCollection();
+    if ((index & 0xFF) == 0xFD && s_live.count != 0 && coll && coll->filesSize <= 0xFD) return;
+    ((AttachCache_t)Addr(0x141b55bd0))(stream, cache, index);
+}
+
 // TESObjectREFR::InitItemImpl asks whether a reference is new in its file by comparing the form ID's top byte with
-// the file's compile index: medium files keep compile index FE (like light files) but their IDs start with FD.
+// the file's compile index, which is FD for medium files.
 static uint8_t __cdecl Hook_CompileIndexForIDs(TESFile* file) {
     if (IsActiveMedium(file, nullptr)) return 0xFD;
     return FileCompileIndex(file);
@@ -532,7 +573,7 @@ static bool __cdecl Hook_FindLandDataForLand(void* world, int32_t x, int32_t y, 
 // otherwise what was there before
 static uint32_t __cdecl Hook_CdxIndex(TESFile* file) {
     uint32_t m;
-    if (FileCompileIndex(file) == 0xFE && IsActiveMedium(file, &m)) return 0xFD | (m << 8);
+    if (IsActiveMedium(file, &m)) return 0xFD | (m << 8);
     if (s_prevCdxIndex) return s_prevCdxIndex(file);
     return FileCompileIndex(file);
 }
@@ -941,7 +982,17 @@ static const Site kSites[] = {
     {"AddCompiledFile", 0x1401158e3, "e898c60100"},
     {"CompileFiles 1", 0x140116dd0, "e8abb10100"},
     {"CompileFiles 2", 0x140116ef0, "e88bb00100"},
-    {"HotLoadPlugin", 0x14011c31b, "e8605c0100"},
+    {"HotLoadPlugin", 0x14011c318, "498bcde8605c0100"},
+    {"AddCompiledFile: is it listed", 0x1401158d7, "e8743f0100"},
+    {"CompileFiles 1: is it listed", 0x140116dc0, "e88b2a0100"},
+    {"CompileFiles 2: is it listed", 0x140116ee4, "e867290100"},
+    {"CompileFiles: open files", 0x140116fab, "8b85e80f0000"},
+    {"ClearData", 0x1401179fe, "4d8daec00f0000"},
+    {"RemoveListFile", 0x1401155c6, "488d8dc00f0000"},
+    {"CheckModsLoaded", 0x140117d64, "0fb6442438"},
+    {"SavePluginList", 0x140cdf58d, "488b3decfabe04"},
+    {"FormStreamer WriteHeader", 0x14030bbc2, "488b1db7345c05"},
+    {"Thread clone page cache", 0x140132cd0, "e8fb2ea201"},
     {"TESObjectREFR::InitItemImpl compile index", 0x1403ed60e, "e8bd2ed4ff"},
     {"SCOL InitItemImpl mask", 0x1402fcea4, "e8d750e3ff84c0740eb9ff0f0000eb0c"},
     {"SCOL BuildCreatedNIFName mask", 0x1402fe880, "e8fb36e3ff84c0740eb9ff0f0000eb0c"},
@@ -1174,6 +1225,72 @@ static int CheckPatchesIntact(const char* when) {
     return changed;
 }
 
+// sub rsp,28h; <before>; call [rip+X]; <after>; add rsp,28h; <tail>; ret; X: dq target
+static uint8_t* FrameCave(void* target, std::initializer_list<uint8_t> before, std::initializer_list<uint8_t> after,
+                          std::initializer_list<uint8_t> tail) {
+    Code c;
+    c.put({0x48, 0x83, 0xEC, 0x28});
+    c.put(before);
+    size_t callAt = c.b.size();
+    c.put({0xFF, 0x15, 0, 0, 0, 0});
+    c.put(after);
+    c.put({0x48, 0x83, 0xC4, 0x28});
+    c.put(tail);
+    c.put({0xC3});
+    while (c.b.size() % 8) c.put({0xCC});
+    int32_t disp = (int32_t)(c.b.size() - (callAt + 6));
+    memcpy(&c.b[callAt + 2], &disp, 4);
+    c.u64((uint64_t)target);
+    return EmitCave(c);
+}
+
+// The places where the engine goes through its file arrays (all in kSites)
+static void PatchMediumList() {
+    // HotLoadPlugin: file in r13. 0/1 goes on to the engine's full/light choice, 2 returns to the code after both
+    {
+        Code c;
+        c.put({0x4C, 0x89, 0xE9});                    // mov rcx, r13
+        c.put({0x48, 0x83, 0xEC, 0x28});              // sub rsp, 28h
+        c.put({0x48, 0xB8});                          // mov rax, Hook_HotLoadKind
+        c.u64((uint64_t)&Hook_HotLoadKind);
+        c.put({0xFF, 0xD0});                          // call rax
+        c.put({0x48, 0x83, 0xC4, 0x28});              // add rsp, 28h
+        c.put({0x83, 0xF8, 0x02});                    // cmp eax, 2
+        c.put({0x75, 0x0E});                          // jne done
+        c.put({0x48, 0xB9});                          // mov rcx, 14011C3BDh
+        c.u64((uint64_t)Addr(0x14011c3bd));
+        c.put({0x48, 0x89, 0x0C, 0x24});              // mov [rsp], rcx
+        c.put({0xC3});                                // done: ret
+        PatchRegion(0x14011c318, 8, {}, EmitCave(c), {}, 0);
+    }
+    // CompileFiles, before it opens the light files: rdx must stay 0 and eax gets the light count
+    PatchRegion(0x140116fab, 6, {},
+                FrameCave((void*)&Hook_OpenMediums, {}, {}, {0x31, 0xD2, 0x8B, 0x85, 0xE8, 0x0F, 0x00, 0x00}), {}, 0);
+    // ClearData: lea r13, [r14+0FC0h]
+    PatchRegion(0x1401179fe, 7, {},
+                FrameCave((void*)&Hook_ClearMediums, {}, {}, {0x4D, 0x8D, 0xAE, 0xC0, 0x0F, 0x00, 0x00}), {}, 0);
+    // RemoveListFile: file in rsi, rdx in use; lea rcx, [rbp+0FC0h]
+    PatchRegion(0x1401155c6, 7, {},
+                FrameCave((void*)&Hook_RemoveMedium, {0x48, 0x89, 0x54, 0x24, 0x20, 0x48, 0x89, 0xF1},
+                          {0x48, 0x8B, 0x54, 0x24, 0x20}, {0x48, 0x8D, 0x8D, 0xC0, 0x0F, 0x00, 0x00}), {}, 0);
+    // CheckModsLoaded: result = [rsp+38h] (here 8 further up) or any medium
+    PatchRegion(0x140117d64, 5, {},
+                FrameCave((void*)&Hook_AnyMedium, {}, {}, {0x0F, 0xB6, 0xC0, 0x0F, 0xB6, 0x4C, 0x24, 0x40, 0x09, 0xC8}), {}, 0);
+    // SavePluginList: rdi, FormStreamer WriteHeader: rbx (rcx and rdx in use there) = the TESDataHandler to read from
+    PatchRegion(0x140cdf58d, 7, {}, FrameCave((void*)&Hook_SaveListView, {}, {}, {0x48, 0x89, 0xC7}), {}, 0);
+    {
+        Code c;
+        c.put({0x51, 0x52, 0x48, 0x83, 0xEC, 0x28});  // push rcx; push rdx; sub rsp, 28h
+        c.put({0x48, 0xB8});                          // mov rax, Hook_StreamListView
+        c.u64((uint64_t)&Hook_StreamListView);
+        c.put({0xFF, 0xD0});                          // call rax
+        c.put({0x48, 0x83, 0xC4, 0x28, 0x5A, 0x59});  // add rsp, 28h; pop rdx; pop rcx
+        c.put({0x48, 0x89, 0xC3, 0xC3});              // mov rbx, rax; ret
+        PatchRegion(0x14030bbc2, 7, {}, EmitCave(c), {}, 0);
+    }
+    Write5(0x140132cd0, 0xE8, AbsJumpStub((void*)&Hook_AttachCache));
+}
+
 static bool ApplyPatches() {
     if (!VerifySites()) return false;
     if (!AllocCave()) {
@@ -1196,7 +1313,12 @@ static bool ApplyPatches() {
     Write5(0x1401158e3, 0xE8, isSmall);
     Write5(0x140116dd0, 0xE8, isSmall);
     Write5(0x140116ef0, 0xE8, isSmall);
-    Write5(0x14011c31b, 0xE8, isSmall);
+    // Medium files go in the medium list, at the check whether the file is listed already
+    void* isListed = AbsJumpStub((void*)&Hook_IsListed);
+    Write5(0x1401158d7, 0xE8, isListed);
+    Write5(0x140116dc0, 0xE8, isListed);
+    Write5(0x140116ee4, 0xE8, isListed);
+    PatchMediumList();
     Write5(0x1403ed60e, 0xE8, AbsJumpStub((void*)&Hook_CompileIndexForIDs));
 
     // 4. Local ID masks: the call and the mask choice become one call that leaves the mask in the register used next
@@ -1604,6 +1726,7 @@ __declspec(dllexport) bool MM_TestResolve(uint32_t id, uint32_t* out) { return H
 __declspec(dllexport) bool MM_TestResolveHandle(uint64_t h, uint64_t* out) { return Hook_F4SEResolveHandle(h, out); }
 __declspec(dllexport) uint8_t MM_TestCompileIndexForIDs(TESFile* f) { return Hook_CompileIndexForIDs(f); }
 __declspec(dllexport) bool MM_TestIsSmallForCollection(TESFile* f) { return Hook_IsSmallForCollection(f); }
+__declspec(dllexport) uint32_t MM_TestMediumCount() { return s_live.count; }
 __declspec(dllexport) int MM_TestCheckIntact() { return CheckPatchesIntact("test"); }
 __declspec(dllexport) void MM_TestSetTerrainScope(bool on) { TlsSetValue(g_tls, on ? (void*)1 : nullptr); }
 __declspec(dllexport) uint32_t MM_TestCdxIndex(TESFile* f) { return Hook_CdxIndex(f); }
