@@ -212,7 +212,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.4.zip`: the last released build, in which medium plugins still share the light list. It hasn't
+- `release/MediumMasters-1.0.0-beta.5.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
