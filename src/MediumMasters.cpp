@@ -12,7 +12,7 @@
 //   - TESFile::LoadTESInfo keeps the 0x400 flag (the engine masks header flags to 0x391)
 //   - TESFile::AdjustFormIDFileIndex gives medium records FDxxyyyy (every load-time form ID goes through it)
 //   - medium files get a list of their own, outside the full and light arrays: the places that add a file put them there,
-//     and the engine's loops over its arrays (open, close, remove, mods loaded, save list, form stream) include them
+//     and the engine's loops over its arrays (open, clear, remove, mods loaded, save list, form stream) include them
 //   - the 9 places that mask a form ID down to the file's own object ID use 0xFFFF for medium files
 //   - the 7 places that go from a form ID back to its file understand FD (4 whole functions, 3 inlined copies)
 //   - saves: a small companion file (<save>.fos.mm) records the medium files in index order, so a save's FD IDs
@@ -174,8 +174,9 @@ struct MediumTable {
 static MediumTable s_live;
 static SRWLOCK s_liveLock = SRWLOCK_INIT;
 // Stands in for a file that was deleted from the in-game mods menu until the reload that follows, so the medium indexes
-// after it stay right
+// after it stay right. It has a plugin-like name, because a save made in between lists it. No plugin can have that name
 alignas(16) static uint8_t s_removedFile[0x400];
+static const char kRemovedName[] = "<removed>.esp";
 static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patched the precombine mesh-name mask
 static bool s_warnedFullSlots = false;
 static bool s_warnedMediumLimit = false;
@@ -193,6 +194,13 @@ static inline bool IsMediumFlagged(TESFile* f) {
 static inline uint32_t NextObjectID(TESFile* f) { return *(uint32_t*)((char*)f + 0x330) & 0xFFFFFF; }
 
 static inline MediumTable* Table() { return &s_live; }
+
+// The live medium file with that index, or null (also for a removed one)
+static inline TESFile* LiveMedium(uint32_t m) {
+    if (m >= s_live.count) return nullptr;
+    TESFile* f = s_live.medium[m];
+    return (void*)f == (void*)s_removedFile ? nullptr : f;
+}
 
 // A file in the live medium list, or the engine's per-thread copy of one (same name)
 static inline bool IsActiveMedium(TESFile* f, uint32_t* indexOut) {
@@ -246,8 +254,7 @@ static bool CollectionHasMedium(TESFileCollection* coll) {
 // The m-th medium file of a collection
 static TESFile* MediumOf(TESFileCollection* coll, uint32_t m) {
     if (coll == LiveCollection()) {
-        MediumTable* t = Table();
-        return m < t->count ? t->medium[m] : nullptr;
+        return LiveMedium(m);
     }
     uint32_t n = 0;
     for (uint32_t i = 0; i < coll->smallSize; i++) {
@@ -298,7 +305,7 @@ static TESFile* __cdecl Hook_ConstructFormsGetFile(void* self, uint32_t formID) 
 static TESFile* LiveFileByName(const std::string& name) {
     MediumTable* t = Table();
     for (uint32_t i = 0; i < t->count; i++)
-        if (t->medium[i] && _stricmp(FileName(t->medium[i]), name.c_str()) == 0) return t->medium[i];
+        if (LiveMedium(i) && _stricmp(FileName(t->medium[i]), name.c_str()) == 0) return t->medium[i];
     TESFileCollection* coll = LiveCollection();
     if (!coll) return nullptr;
     for (uint32_t i = 0; i < coll->filesSize; i++)
@@ -406,23 +413,24 @@ static uint32_t __cdecl Hook_HotLoadKind(TESFile* file) {
 
 // What the engine does with every file of its two arrays, for the medium list:
 typedef bool (*FileOpen_t)(TESFile*, uint32_t, bool);   // TESFile::OpenTES          0x14012e470
-typedef void (*FileFn_t)(TESFile*);                     // close 0x140133420, TESFile::ClearCompileIndex 0x140130530
+typedef void (*FileFn_t)(TESFile*);                     // RemoveFromOwnedIDMap 0x140133420, ClearCompileIndex 0x140130530
 
 // ... TESDataHandler::CompileFiles opens them and adds up their record counts (0x1458d3058)
 static void __cdecl Hook_OpenMediums() {
     for (uint32_t i = 0; i < s_live.count; i++) {
-        TESFile* f = s_live.medium[i];
+        TESFile* f = LiveMedium(i);
+        if (!f) continue;
         if (((FileOpen_t)Addr(0x14012e470))(f, 0, false)) *(uint32_t*)Addr(0x1458d3058) += *(uint32_t*)((char*)f + 0x32c);
     }
 }
 
-// ... TESDataHandler::ClearData closes them, clears their compile index and empties the arrays
+// ... TESDataHandler::ClearData frees their temporary IDs, clears their compile index and empties the arrays
 static void __cdecl Hook_ClearMediums() {
     AcquireSRWLockExclusive(&s_liveLock);
     uint32_t count = s_live.count;
     for (uint32_t i = 0; i < count; i++) {
-        TESFile* f = s_live.medium[i];
-        if ((void*)f == (void*)s_removedFile) continue;
+        TESFile* f = LiveMedium(i);
+        if (!f) continue;
         ((FileFn_t)Addr(0x140133420))(f);
         ((FileFn_t)Addr(0x140130530))(f);
     }
@@ -434,7 +442,10 @@ static void __cdecl Hook_ClearMediums() {
 static void __cdecl Hook_RemoveMedium(TESFile* file) {
     AcquireSRWLockExclusive(&s_liveLock);
     for (uint32_t i = 0; i < s_live.count; i++)
-        if (s_live.medium[i] == file) s_live.medium[i] = (TESFile*)s_removedFile;
+        if (s_live.medium[i] == file) {
+            memcpy(s_removedFile + 0x70, kRemovedName, sizeof(kRemovedName));
+            s_live.medium[i] = (TESFile*)s_removedFile;
+        }
     ReleaseSRWLockExclusive(&s_liveLock);
 }
 
@@ -464,7 +475,7 @@ static char* __cdecl Hook_StreamListView() { return MakeListView(&s_streamView);
 
 // The page cache step of TESFile::GetThreadSafeFileForThread, which clones a file for another thread: not for medium
 // files (see AddMedium). A full plugin can only have FD if there are 254 of them.
-typedef void (*AttachCache_t)(void* stream, void* cache, uint32_t index);   // 0x141b55bd0
+typedef void (*AttachCache_t)(void* stream, void* cache, uint32_t index);   // BSFile::SetPageCache 0x141b55bd0
 static void __cdecl Hook_AttachCache(void* stream, void* cache, uint32_t index) {
     TESFileCollection* coll = LiveCollection();
     if ((index & 0xFF) == 0xFD && s_live.count != 0 && coll && coll->filesSize <= 0xFD) return;
@@ -603,9 +614,9 @@ static bool ResolveSavedMedium(uint32_t formId, uint32_t* idOut) {
     if (top == 0xFD && (s_haveSaveMediumNames || (save && CollectionHasMedium(save)))) {
         *idOut = Hook_SaveConvertFormID(save, formId);
     } else if (top == 0xFD && !save && Table()->count != 0) {
-        MediumTable* t = Table();
         uint32_t m = (formId >> 16) & 0xFF;
-        *idOut = m < t->count ? SavedIDToLive(t->medium[m], formId, true) : 0;
+        TESFile* file = LiveMedium(m);
+        *idOut = file ? SavedIDToLive(file, formId, true) : 0;
     } else {
         TESFile* file = save ? Hook_CollectionLookup(save, formId) : nullptr;
         if (!file || !IsActiveMedium(file, nullptr)) return false;

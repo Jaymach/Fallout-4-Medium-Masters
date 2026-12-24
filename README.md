@@ -72,7 +72,7 @@ a mismatch there skips only that fix and is logged.
 - **Header read** (`TESFile::LoadTESInfo`): keeps the 0x400 flag, which the engine would otherwise throw away.
 - **Load order** (`CompileFiles` twice, `AddCompiledFile`, `HotLoadPlugin`): medium plugins go in a list of their own,
   256 long, and take no place among the full or the light plugins. The engine's loops over its own two lists include the
-  medium ones where that matters: opening the files (`CompileFiles`), closing them (`ClearData`), deleting one
+  medium ones where that matters: opening the files (`CompileFiles`), emptying the lists for a reload (`ClearData`), deleting one
   (`RemoveListFile`) and the check whether any mod is loaded (`CheckModsLoaded`).
 - **Index fields**: a medium plugin has compile index `FD` and small index `medium index << 4`, so the usual sum
   `compileIndex << 24 | smallIndex << 12 | ID` gives its real form ID. The game would give all files with index `FD` one
@@ -136,8 +136,9 @@ a mismatch there skips only that fix and is logged.
   similar): a DLL that adds both index fields to the ID gets the right form. One that uses only the compile index gets a
   form of medium plugin 00. Which one a given DLL does hasn't been checked, so test before you rely on it.
 - **Plugins that go through the game's lists don't see medium plugins**, because they are in neither. That includes
-  F4SE's own `Game.IsPluginInstalled`, `GetInstalledLightPlugins` and `GetPluginDependencies`, and the plugin list in
-  crash logs. `Game.GetFormFromFile` is not affected.
+  two functions F4SE adds to Papyrus, `Game.GetInstalledLightPlugins` and `Game.GetPluginDependencies`, and probably the
+  plugin list in crash logs. The game's own `Game.IsPluginInstalled` and `Game.GetFormFromFile` work: they look the
+  plugin up by name in the list of all plugins.
 - **Terrain, precombines and previs** in medium plugins (below) were tested in the emulator and test harness, not yet
   in game with a real medium worldspace mod. That medium objects stay visible when kept out of the previs table, and
   that medium terrain is drawn in a worldspace with previs, is reasoned from the game code, not yet seen in game.

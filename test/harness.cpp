@@ -34,6 +34,7 @@ static bool FakeCdxNext(void*, void*, uint64_t* entry) {
     return true;
 }
 static uint32_t FakeArrayAdd(void*, void*, uint32_t, uint32_t) { return g_cdx.added++; }
+struct FakeFile { uint8_t b[0x400]; };
 // Stand-ins for the save buffer, string array and file functions (test 7)
 static std::string g_list;
 static std::vector<uint8_t> g_buffer;
@@ -48,6 +49,10 @@ static void FakeArrayNames(FakeFileArray* a, void*) { for (uint32_t i = 0; i < a
 static int FakeForEach(void*, void*) { return 1; }
 static bool FakeOpen(char* f, uint32_t, bool) { g_list += std::string(f + 0x70) + "|"; return true; }
 static void FakeClose(char* f) { g_list += std::string(f + 0x70) + "|"; }
+static FakeFile* g_named;
+static const char* FakeString(void*) { return "name"; }
+static FakeFile* FakeGetListFile(void*, const char*) { return g_named; }
+static uint64_t FakeFormByID(uint32_t id) { return id; }
 static void FakeAttach(void*, void*, uint32_t index) { g_attached = index & 0xFF; }
 static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
@@ -58,7 +63,6 @@ static void Check(const char* what, uint64_t got, uint64_t want) {
     printf("%s %-58s got %08llX want %08llX\n", ok ? "PASS" : "FAIL", what, (unsigned long long)got, (unsigned long long)want);
 }
 
-struct FakeFile { uint8_t b[0x400]; };
 static FakeFile* MakeFile(const char* name, uint32_t flags, uint8_t compileIndex, uint16_t smallIndex) {
     FakeFile* f = (FakeFile*)calloc(1, sizeof(FakeFile));
     strcpy((char*)f->b + 0x70, name);
@@ -226,6 +230,9 @@ int main(int argc, char** argv) {
     Check("add: index fields give MediumTwo FD01F00D", usual(m2, 0xF00D), 0xFD01F00D);
     Check("add: next object ID gets the index, as in SetCompileIndex", *(uint32_t*)(m1->b + 0x330), 0xFD000999);
     Check("add: LightPlugin keeps light index 0", light->b[0x370] == 0xFE && *(uint16_t*)(light->b + 0x372) == 0, 1);
+
+    Check("add: both CompileFiles checks use the same code as AddCompiledFile's", CallTarget(0x140116dc0) == CallTarget(0x1401158d7) &&
+          CallTarget(0x140116ee4) == CallTarget(0x1401158d7), 1);
 
     // 1. AdjustFormIDFileIndex (0x140131fa0)
     typedef void (*Adjust_t)(void*, uint32_t*);
@@ -407,6 +414,26 @@ int main(int argc, char** argv) {
         with({{0x1401204b0, (const void*)&FakeForEach, {}}},
              [&] { Check("mods loaded: a medium plugin counts", ((bool (*)(void*, bool))A(0x140117d00))(dh, false), 1); });
 
+        // Papyrus Game.IsPluginInstalled and Game.GetFormFromFile, the game's own code. Only the string, the lookup by name
+        // in the list of all plugins and the form table are replaced
+        with({{0x141b41fe0, (const void*)&FakeString, {}}, {0x140115390, (const void*)&FakeGetListFile, {}},
+              {0x140152c90, (const void*)&FakeFormByID, {}}}, [&] {
+            typedef bool (*Installed_t)(void*, uint32_t, void*, void*);
+            typedef uint64_t (*FromFile_t)(void*, uint32_t, void*, uint32_t, void*);
+            Installed_t installed = (Installed_t)A(0x1413c1b10);
+            FromFile_t fromFile = (FromFile_t)A(0x1413c10a0);
+            g_named = m2;
+            Check("Papyrus IsPluginInstalled: medium", installed(nullptr, 0, nullptr, nullptr), 1);
+            Check("Papyrus GetFormFromFile(0100F00D, MediumTwo)", fromFile(nullptr, 0, nullptr, 0x0100F00D, nullptr), 0xFD01F00D);
+            g_named = light;
+            Check("Papyrus IsPluginInstalled: light", installed(nullptr, 0, nullptr, nullptr), 1);
+            Check("Papyrus GetFormFromFile(01000ABC, LightPlugin)", fromFile(nullptr, 0, nullptr, 0x01000ABC, nullptr), 0xFE000ABC);
+            g_named = MakeFile("NotLoaded.esp", 0x400, 0xFF, 0);
+            Check("Papyrus IsPluginInstalled: medium that isn't loaded", installed(nullptr, 0, nullptr, nullptr), 0);
+            g_named = nullptr;
+            Check("Papyrus IsPluginInstalled: no such plugin", installed(nullptr, 0, nullptr, nullptr), 0);
+        });
+
         // Sites inside long functions: run the patched instruction with the registers it has there
         // site(rcx = register block): loads rbp, rsi, r13, r14, rdx, calls the patch code, stores rax, rcx, rdx, r13
         struct Regs { uint64_t rbp, rsi, r13, r14, rdx, rax, rcx; void* target; } g = {};
@@ -469,8 +496,23 @@ int main(int argc, char** argv) {
         // RemoveListFile: rsi = file, rbp = data handler, rdx kept
         g.rsi = (uint64_t)m1; g.rdx = 0x1234; site(0x1401155c6);
         Check("remove: rcx = the full array, rdx kept", g.rcx == (uint64_t)live && g.rdx == 0x1234, 1);
-        Check("remove: MediumOne's index has no plugin now", (uintptr_t)collLookup(live, 0xFD00F00D) != (uintptr_t)m1, 1);
+        Check("remove: MediumOne's index has no plugin now", (uintptr_t)collLookup(live, 0xFD00F00D), 0);
+        { uint32_t out = 0; Check("remove: F4SE resolve FD00F00D fails", resolve(0xFD00F00D, &out), 0); }
         Check("remove: MediumTwo keeps index 01", (uintptr_t)collLookup(live, 0xFD01F00D), (uintptr_t)m2);
+
+        // A save made now, before the reload: its list must be readable, with every plugin at its index
+        {
+            std::string dir = std::string(argv[3]) + "\\";
+            CreateDirectoryA((dir + "Saves").c_str(), nullptr);
+            ((void (*)(const char*))GetProcAddress(dll, "MM_TestSetMyGamesDir"))(dir.c_str());
+            ((void (*)(const char*))GetProcAddress(dll, "MM_TestWriteSaveList"))("Removed");
+            Check("remove: a save made before the reload lists 3", ((int (*)(const char*))GetProcAddress(dll, "MM_TestReadSaveList"))("Removed"), 3);
+            Coll none = {};
+            Check("remove: its FD01F00D is still MediumTwo's", convert(&none, 0xFD01F00D), 0xFD01F00D);
+            Check("remove: its FD00F00D has no plugin", convert(&none, 0xFD00F00D), 0);
+            setSaveNames(nullptr, 0);
+            DeleteFileA((dir + "Saves\\Removed.fos.mm").c_str());
+        }
 
         // ClearData: r14 = data handler, r13 = the full array afterwards. The removed file isn't touched any more
         g_list.clear(); m1->b[0x370] = 0x77;
