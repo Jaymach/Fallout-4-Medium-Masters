@@ -1327,6 +1327,8 @@ int main(int argc, char** argv) {
         Check("integrity: it gives no message box", warnings(), 0);
         if (!geomClash) Check("integrity: an overwritten FaceGeom name site is found", broken(0x1405b9004), 1);
         Check("integrity: that gives no message box either", warnings(), 0);
+        Check("integrity: an achievements patch that ran later is fine", broken(0x140117d64), 0);
+        Check("integrity: that gives no message box either", warnings(), 0);
         Check("integrity: an overwritten core patch is found", broken(0x1403ed60e), 1);
         Check("integrity: it gives a message box", warnings(), 1);
         Check("integrity: another one is found", broken(0x1401158e3), 1);

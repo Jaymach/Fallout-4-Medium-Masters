@@ -1217,6 +1217,11 @@ static int CheckPatchesIntact(const char* when) {
     for (size_t i = 0; i < s_written.size(); i++) {
         const Written& w = s_written[i];
         if (memcmp((void*)w.at, w.bytes.data(), w.bytes.size()) == 0) continue;
+        if (w.at == Addr(0x140117d64)) {   // an achievements patch that ran later: as harmless as one that ran first
+            Log("(%s) CheckModsLoaded was changed by another plugin, such as an achievements patch; medium plugins work normally",
+                when);
+            continue;
+        }
         bool isCore = i < s_coreWrites && w.at != Addr(0x1405b9004);
         Log("ERROR (%s): the patch at %llX was overwritten by another plugin; %s", when,
             (unsigned long long)(w.at - g_base + 0x140000000ULL),
