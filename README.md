@@ -139,6 +139,9 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
   - Spell Perk Item Distributor 2.0: IDs work. A filter by plugin name matches the records of every medium plugin.
   - RobCo Patcher 6.0.6: not reliable. IDs resolve to medium plugin 00, and a config file named after a medium plugin is
     skipped.
+  - Mod Configuration Menu 1.39, Extended Dialogue Interface, Pip-Boy Tabs, Deadeye, Bullet Counted Reload and a number of
+    others look records up the way RobCo Patcher does: right for medium plugin 00 only. An MCM menu that names records of
+    its own plugin (`MyMod.esp|F00D`) therefore breaks when that plugin becomes medium, unless it is medium 00.
   - Others: a DLL that adds both index fields to the ID gets the right form; one that uses only the compile index gets a
     form of medium plugin 00.
 - **Plugins that go through the game's lists don't see medium plugins**, because they are in neither. That includes
