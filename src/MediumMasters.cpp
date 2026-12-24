@@ -91,7 +91,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 7";
+static const char kVersionText[] = "1.0.0 beta 8";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -1421,12 +1421,59 @@ static void PatchPrevisDoors() {
     Log("medium previs door fix installed%s", st == 2 ? " (chained to ESLTerrainFix for other plugins)" : "");
 }
 
+// TESObjectCELL::FindReferenceInFile (0x1403bd030), called by the dynamic persistence manager when a quest or location
+// needs a reference that isn't loaded. It compares the form ID's lower 24 bits with the ID as stored in the plugin, which
+// has no medium index in it: FD01F00D must be looked for as 00F00D.
+static bool __cdecl Hook_FindReferenceInFile(TESFile* file, uint32_t formID) {
+    if ((formID >> 24) == 0xFD) formID &= 0xFF00FFFF;
+    return ((bool(__cdecl*)(TESFile*, uint32_t))Addr(0x1403bd030))(file, formID);
+}
+
+// TESDataHandler::GetExtCellDataFromFileByEditorID (0x140112fb0): "coc" (and the start cell) to an exterior cell by
+// name. It reads the full plugins only, so a second pass gives it the medium ones, through a copy of the data handler
+// with their list in place of the full one. It uses nothing else of the data handler but the worldspace array.
+static void* __cdecl Hook_GetExtCellByEditorID(char* dataHandler, const char* name, int32_t* x, int32_t* y) {
+    typedef void*(__cdecl * Fn)(char*, const char*, int32_t*, int32_t*);
+    Fn fn = (Fn)Addr(0x140112fb0);
+    void* world = fn(dataHandler, name, x, y);
+    if (world || !dataHandler) return world;
+    std::vector<TESFile*> files;
+    for (uint32_t i = 0; i < Table()->count; i++) {
+        TESFile* f = LiveMedium(i);
+        if (f && !(FileFlags(f) & 0x10)) files.push_back(f);   // 0x10 (optimized file) takes another path
+    }
+    if (files.empty()) return nullptr;
+    std::vector<char> view(dataHandler, dataHandler + 0x1000);
+    *(TESFile***)(view.data() + 0xfc0) = files.data();
+    *(uint32_t*)(view.data() + 0xfd0) = (uint32_t)files.size();
+    return fn(view.data(), name, x, y);
+}
+
+static void PatchCallPair(const char* what, const uint64_t (&sites)[2], uint64_t target, void* hook) {
+    for (uint64_t va : sites)
+        if (Rel32Target(Addr(va), 0xE8) != Addr(target)) {
+            Log("ERROR: %s: call at %llX does not match 1.10.163 (another plugin patched it?); not installed", what,
+                (unsigned long long)va);
+            return;
+        }
+    void* stub = AbsJumpStub(hook);
+    for (uint64_t va : sites) Write5(va, 0xE8, stub);
+}
+
 // The sites ESLTerrainFix may also patch, done once every F4SE plugin has loaded (so it has patched first, if present)
 static void ApplyDeferred() {
     if (!s_corePatched || s_deferredDone) return;
     s_deferredDone = true;
     bool eslLoaded = GetModuleHandleA("ESLTerrainFix.dll") != nullptr;
     Log("ESLTerrainFix.dll %s", eslLoaded ? "is loaded: medium code chains to it where it patched" : "is not loaded");
+
+    // 0. Unloaded references and "coc", always
+    {
+        static const uint64_t kFindRef[2] = {0x14018cc95, 0x14018ccd4};
+        static const uint64_t kExtCell[2] = {0x140d3f65d, 0x140e9a9f3};
+        PatchCallPair("unloaded references of medium plugins", kFindRef, 0x1403bd030, (void*)&Hook_FindReferenceInFile);
+        PatchCallPair("coc to exterior cells of medium plugins", kExtCell, 0x140112fb0, (void*)&Hook_GetExtCellByEditorID);
+    }
 
     // 1. Precombine lookup region (medium file lookup and mesh names), always
     {

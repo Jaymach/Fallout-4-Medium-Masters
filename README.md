@@ -132,6 +132,9 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
 
 - **Saves made with medium plugins need this DLL.** Without it those plugins load as full plugins and the save's
   form IDs no longer match.
+- Object and tree LOD stores 24-bit form IDs without the plugin's index, and the game tries them against full plugins only
+  (`BGSDistantObjectBlock::Prepare`, `BGSDistantTreeBlock::UpdateTreeVisibility`). LOD of a medium plugin's own references
+  may therefore stay visible when the reference is disabled, as with light plugins.
 - At most 253 full plugins (00-FC). A 254th full plugin would clash with slot FD; the log reports it.
 - **Forms in medium plugins in DLL config files.** Checked by running the lookup code of these versions outside the game,
   not in game. Write only the last four digits of the ID (`F00D`, not `FD01F00D`).
@@ -176,6 +179,11 @@ code. Without ESLTerrainFix, everything that isn't medium runs the game's origin
 - **Doors with previs**: the game keeps a set of open doors, keyed by form ID, and looks a door up there by the ID in the
   `.uvd`, which has no medium index. A medium door is now filed under its 4-digit ID, so previs sees it open (site
   0x1427B0337). Up to beta 6 it was never found, and what is behind an open medium door could stay hidden.
+- **References that aren't loaded**: when a quest or location needs a reference in a cell that isn't loaded, the game looks
+  for it in the plugin by the lower 24 bits of its form ID, which for a medium plugin include its index. It is now looked
+  for by its 4-digit ID (calls at 0x14018CC95 and 0x14018CCD4). Up to beta 7 only the first medium plugin's were found.
+- **`coc` to an exterior cell by name**: the game searches full plugins only; medium ones are now searched after them
+  (calls at 0x140D3F65D and 0x140E9A9F3). Console `help` still doesn't list the cells of light or medium plugins.
 
 Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (both default to on; they only affect medium plugins):
 
@@ -225,7 +233,7 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.7.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
+- `release/MediumMasters-1.0.0-beta.8.zip`: the plugin built from this source, ready to install with Vortex. It hasn't
   been tested in game yet.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
