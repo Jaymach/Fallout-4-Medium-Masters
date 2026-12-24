@@ -24,6 +24,8 @@ static void FakeCallbackForID(uint32_t id, void* const* cb) { g_vis.cbId = id; g
 static void FakeCallbackForObj(void* obj, void* const* cb) { g_vis.cbObj = obj; g_vis.cbCell = cb[1]; }
 
 static const uintptr_t kBase = 0x140000000ULL;
+static uintptr_t g_base = kBase;                                                  // where the image is mapped (argv[5])
+static inline uintptr_t A(uint64_t va) { return g_base + (uintptr_t)(va - kBase); }
 // Stand-ins for the .cdx B-tree and the array GetRefrKeys fills: two entries for one key, then the end
 static struct { uint32_t count, added, stored; } g_cdx;
 static bool FakeCdxSeek(void*, void*, const uint64_t*) { return true; }
@@ -49,12 +51,41 @@ static void FakeArrayNames(FakeFileArray* a, void*) { for (uint32_t i = 0; i < a
 static int FakeForEach(void*, void*) { return 1; }
 static bool FakeOpen(char* f, uint32_t, bool) { g_list += std::string(f + 0x70) + "|"; return true; }
 static void FakeClose(char* f) { g_list += std::string(f + 0x70) + "|"; }
+// A save's plugin list, as SavePluginList writes it and LoadPluginList reads it back
+static std::string g_saved;
+static size_t g_readAt;
+static std::vector<FakeFile*> g_all;                  // the list of all plugins
+static void SaveBufString(FakeBuf* b, const char* s, uint32_t) {
+    uint16_t n = (uint16_t)strlen(s);
+    memcpy(b->data + b->size, &n, 2); memcpy(b->data + b->size + 2, s, n); b->size += 2 + n;
+}
+static void SaveBufFlush(FakeBuf* b, void*) { g_saved.assign((const char*)b->data, b->size); }
+static uint8_t ReaderVersion(void*) { return 0x44; }
+static void* g_readerVtable[2] = {nullptr, (void*)&ReaderVersion};
+static void ReaderCtor(void** r) { *r = g_readerVtable; g_readAt = 0; }
+static void ReaderBytes(void*, void* to, uint32_t size, uint32_t) { memcpy(to, &g_saved[g_readAt], size); g_readAt += size; }
+static void ReaderString(void*, char* to) {
+    uint16_t n; memcpy(&n, &g_saved[g_readAt], 2); g_readAt += 2;
+    memcpy(to, &g_saved[g_readAt], n); to[n] = 0; g_readAt += n;
+}
+static FakeFile* FindListed(void*, const char* name) {
+    for (FakeFile* f : g_all) if (_stricmp((char*)f->b + 0x70, name) == 0) return f;
+    return nullptr;
+}
+struct Coll;
+static Coll* g_loading;
+static void* g_storage[2];
+static void ReaderOpen(void*, void*);
+static void* FakeSelf(void* p) { return p; }
+static int64_t FakeNothing() { return 0; }
+static bool FakeTrue() { return true; }
+static std::string g_cdxFiles;
+static void FakeCdxFile(const char* name, uint32_t index) { char s[80]; snprintf(s, sizeof(s), "%s=%X|", name, index); g_cdxFiles += s; }
 static FakeFile* g_named;
 static const char* FakeString(void*) { return "name"; }
 static FakeFile* FakeGetListFile(void*, const char*) { return g_named; }
 static uint64_t FakeFormByID(uint32_t id) { return id; }
 static void FakeAttach(void*, void*, uint32_t index) { g_attached = index & 0xFF; }
-static inline uintptr_t A(uint64_t va) { return va; }   // mapped at the preferred base
 
 static int g_fail = 0;
 static void Check(const char* what, uint64_t got, uint64_t want) {
@@ -76,6 +107,11 @@ struct Coll {
     void** files; uint32_t fcap, p0, fsize, p1;
     void** small; uint32_t scap, p2, ssize, p3;
 };
+// LoadPluginList opens the save's list and then empties the arrays that aren't null: give them their storage right after
+static void ReaderOpen(void*, void*) {
+    g_loading->files = (void**)g_storage[0]; g_loading->fcap = 256;
+    g_loading->small = (void**)g_storage[1]; g_loading->scap = 256;
+}
 
 // ---- ESLTerrainFix 1.2, as it patches the game (stub bytes copied from its source), for the "esl" mode
 static bool g_eslScope = false;
@@ -93,8 +129,8 @@ static const uint8_t kEslKey[] = {0x51,0x4C,0x89,0xE9,0x48,0xC1,0xE9,0x08,0x81,0
 static uint8_t* g_eslStubs = nullptr;
 static void AbsJmpAt(uint8_t* p, const void* to) { uint8_t j[6] = {0xFF,0x25,0,0,0,0}; memcpy(p, j, 6); uint64_t t = (uint64_t)to; memcpy(p + 6, &t, 8); }
 static void CallAt(uint64_t va, const void* to, int len) {
-    uint8_t* p = (uint8_t*)va; p[0] = 0xE8;
-    int32_t d = (int32_t)((intptr_t)to - (intptr_t)(va + 5)); memcpy(p + 1, &d, 4);
+    uint8_t* p = (uint8_t*)A(va); p[0] = 0xE8;
+    int32_t d = (int32_t)((intptr_t)to - (intptr_t)(p + 5)); memcpy(p + 1, &d, 4);
     for (int i = 5; i < len; i++) p[i] = 0x90;
 }
 static bool ApplyEslTerrainFix(uintptr_t imageEnd) {
@@ -107,13 +143,13 @@ static bool ApplyEslTerrainFix(uintptr_t imageEnd) {
     memcpy(g_eslStubs + 0x80, kEslEcx, sizeof(kEslEcx));
     memcpy(g_eslStubs + 0xC0, kEslIdx, sizeof(kEslIdx));
     memcpy(g_eslStubs + 0x100, kEslKey, sizeof(kEslKey));
-    AbsJmpAt((uint8_t*)0x1401547e0, (void*)&EslLabel);
+    AbsJmpAt((uint8_t*)A(0x1401547e0), (void*)&EslLabel);
     CallAt(0x1403a0a8f, g_eslStubs, 5);
     CallAt(0x1403a0b3f, g_eslStubs + 16, 5);
     CallAt(0x14036a26c, g_eslStubs + 0x40, 6);
     for (uint64_t va : {0x1403be4dbULL, 0x1403be585ULL, 0x1403be645ULL}) CallAt(va, g_eslStubs + 0x80, 6);
     for (uint64_t va : {0x140116e8eULL, 0x140116f3bULL}) CallAt(va, g_eslStubs + 0xC0, 5);
-    for (uint64_t va : {0x140116e97ULL, 0x140116f44ULL}) memcpy((void*)va, "\x89\xC2\x90", 3);
+    for (uint64_t va : {0x140116e97ULL, 0x140116f44ULL}) memcpy((void*)A(va), "\x89\xC2\x90", 3);
     CallAt(0x14036e0e0, g_eslStubs + 0x100, 7);
     return true;
 }
@@ -143,7 +179,7 @@ static void MakeThunks() {
         0xC3};
     memcpy(g_thunks + 0x40, k, sizeof(k));
 }
-static void* CallTarget(uint64_t va) { int32_t d; memcpy(&d, (void*)(va + 1), 4); return (void*)(va + 5 + d); }
+static void* CallTarget(uint64_t va) { uintptr_t p = A(va); int32_t d; memcpy(&d, (void*)(p + 1), 4); return (void*)(p + 5 + d); }
 
 int main(int argc, char** argv) {
     if (argc < 4) { printf("usage: harness Fallout4.exe MediumMasters.dll out_dir\n"); return 2; }
@@ -155,24 +191,39 @@ int main(int argc, char** argv) {
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)file.data();
     IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(file.data() + dos->e_lfanew);
     size_t imageSize = nt->OptionalHeader.SizeOfImage;
-    uint8_t* img = (uint8_t*)VirtualAlloc((void*)kBase, imageSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-    if (img != (uint8_t*)kBase) { printf("could not map at 0x140000000 (%p)\n", img); return 2; }
+    if (argc > 5) g_base = (uintptr_t)strtoull(argv[5], nullptr, 16);
+    uint8_t* img = (uint8_t*)VirtualAlloc((void*)g_base, imageSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (img != (uint8_t*)g_base) { printf("could not map at %p (%p)\n", (void*)g_base, img); return 2; }
     memcpy(img, file.data(), nt->OptionalHeader.SizeOfHeaders);
     IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t n = sec[i].SizeOfRawData < sec[i].Misc.VirtualSize ? sec[i].SizeOfRawData : sec[i].Misc.VirtualSize;
         memcpy(img + sec[i].VirtualAddress, file.data() + sec[i].PointerToRawData, n);
     }
-    printf("mapped %s (%zu bytes)\n", argv[1], imageSize);
+    // Another base address, as Windows gives the game: apply the relocations
+    if (g_base != kBase) {
+        IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        size_t n = 0;
+        for (uint32_t at = 0; at < dir.Size;) {
+            IMAGE_BASE_RELOCATION* b = (IMAGE_BASE_RELOCATION*)(img + dir.VirtualAddress + at);
+            if (!b->SizeOfBlock) break;
+            uint16_t* e = (uint16_t*)(b + 1);
+            for (size_t i = 0; i < (b->SizeOfBlock - sizeof(*b)) / 2; i++)
+                if (e[i] >> 12 == IMAGE_REL_BASED_DIR64) { *(uint64_t*)(img + b->VirtualAddress + (e[i] & 0xFFF)) += g_base - kBase; n++; }
+            at += b->SizeOfBlock;
+        }
+        printf("relocated: %zu addresses\n", n);
+    }
+    printf("mapped %s (%zu bytes) at %p\n", argv[1], imageSize, img);
     const bool esl = argc > 4 && strcmp(argv[4], "esl") == 0;
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
     const bool landClash = argc > 4 && strcmp(argv[4], "landclash") == 0;
-    if (landClash) { *(uint8_t*)0x1403a1a59 = 0x90; printf("mode: another plugin changed the terrain callback site first\n"); }
-    if (visClash) { *(uint8_t*)0x140405a9d = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
-    if (geomClash) { *(uint8_t*)0x1405b900d = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
+    if (landClash) { *(uint8_t*)A(0x1403a1a59) = 0x90; printf("mode: another plugin changed the terrain callback site first\n"); }
+    if (visClash) { *(uint8_t*)A(0x140405a9d) = 0x90; printf("mode: another plugin changed one previs map site first\n"); }
+    if (geomClash) { *(uint8_t*)A(0x1405b900d) = 0x01; printf("mode: another plugin changed the FaceGeom site first\n"); }
     if (esl) {
-        if (!ApplyEslTerrainFix(kBase + imageSize)) { printf("cannot place ESLTerrainFix stubs\n"); return 2; }
+        if (!ApplyEslTerrainFix(g_base + imageSize)) { printf("cannot place ESLTerrainFix stubs\n"); return 2; }
         printf("mode: ESLTerrainFix 1.2 patched first\n");
     } else printf("mode: MediumMasters alone\n");
     MakeThunks();
@@ -186,7 +237,7 @@ int main(int argc, char** argv) {
     TestCheck_t checkIntact = (TestCheck_t)GetProcAddress(dll, "MM_TestCheckIntact");
     TestSetSaveNames_t setSaveNames = (TestSetSaveNames_t)GetProcAddress(dll, "MM_TestSetSaveNames");
     std::string logPath = std::string(argv[3]) + "\\patch.log";
-    if (!patch(kBase, logPath.c_str())) { printf("patching failed (see patch.log)\n"); return 1; }
+    if (!patch(g_base, logPath.c_str())) { printf("patching failed (see patch.log)\n"); return 1; }
     printf("patched\n");
     typedef uint8_t* (*TestCave_t)(size_t*);
     size_t caveUsed = 0;
@@ -378,6 +429,8 @@ int main(int argc, char** argv) {
     setLoading(false);
     Check("F4SE resolve FE002ABC outside a load: left to F4SE", leftToF4SE(0xFE002ABC), 1);
 
+    struct Regs { uint64_t rbp, rsi, r13, r14, rdx, rax, rcx; void* target; } g = {};
+    uint8_t* thunkPage = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     // 7. The engine's loops over its file arrays, at each patched place in the game's own code. Functions they call that
     // need a running game are replaced for the test.
     {
@@ -436,7 +489,6 @@ int main(int argc, char** argv) {
 
         // Sites inside long functions: run the patched instruction with the registers it has there
         // site(rcx = register block): loads rbp, rsi, r13, r14, rdx, calls the patch code, stores rax, rcx, rdx, r13
-        struct Regs { uint64_t rbp, rsi, r13, r14, rdx, rax, rcx; void* target; } g = {};
         static const uint8_t th[] = {
             0x53,0x55,0x56,0x41,0x55,0x41,0x56,                  // push rbx, rbp, rsi, r13, r14 (rsp aligned)
             0x48,0x89,0xCB,                                      // mov rbx, rcx
@@ -447,7 +499,7 @@ int main(int argc, char** argv) {
             0x48,0x89,0x43,0x28, 0x48,0x89,0x4B,0x30,            // mov [rbx+28h],rax; mov [rbx+30h],rcx
             0x48,0x89,0x53,0x20, 0x4C,0x89,0x6B,0x10,            // mov [rbx+20h],rdx; mov [rbx+10h],r13
             0x41,0x5E,0x41,0x5D,0x5E,0x5D,0x5B,0xC3};
-        uint8_t* thunk = (uint8_t*)VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        uint8_t* thunk = thunkPage;
         memcpy(thunk, th, sizeof(th));
         auto site = [&](uint64_t va) { g.target = CallTarget(va); ((void (*)(Regs*))thunk)(&g); };
 
@@ -528,6 +580,208 @@ int main(int argc, char** argv) {
         smalls[1] = nullptr; live->ssize = 1;
         files[0] = files[1] = files[2] = nullptr;
     }
+    // TESDataHandler::CompileFiles (0x140116c20), the whole function: the game's own code fills the arrays from the list of
+    // all plugins, with the medium ones in between, and again after a clear. Only the calls that read files or build
+    // records are replaced.
+    {
+        struct Mock { uint64_t va; const void* fn; uint8_t saved[14]; } mocks[] = {
+            {0x1400f68f0, (const void*)&FakeNothing, {}}, {0x1400f52e0, (const void*)&FakeNothing, {}},
+            {0x14012ed70, (const void*)&FakeNothing, {}}, {0x14012f7e0, (const void*)&FakeNothing, {}},
+            {0x14010f010, (const void*)&FakeNothing, {}}, {0x140130230, (const void*)&FakeNothing, {}},
+            {0x140119e80, (const void*)&FakeNothing, {}}, {0x140120c80, (const void*)&FakeNothing, {}},
+            {0x14011b070, (const void*)&FakeNothing, {}}, {0x140130380, (const void*)&FakeTrue, {}},
+            {0x14011d410, (const void*)&FakeCdxFile, {}}, {0x14012e470, (const void*)&FakeOpen, {}},
+            {0x141b55bd0, (const void*)&FakeAttach, {}}, {0x140133420, (const void*)&FakeNothing, {}}};
+        for (Mock& m : mocks) { memcpy(m.saved, (void*)A(m.va), 14); AbsJmpAt((uint8_t*)A(m.va), m.fn); }
+        // thread-local storage as the game's own code expects it, in a slot this program doesn't use
+        static uint8_t tls[0x2000], singleton[0x2000];
+        static void* slots[64];
+        void** teb = (void**)NtCurrentTeb();
+        void* keepSlots = teb[0x58 / 8];
+        memcpy(slots, keepSlots, 4 * sizeof(void*));
+        slots[40] = tls;
+        *(uint32_t*)A(0x1467347b4) = 40;
+        *(void**)A(0x145aa4288) = singleton;
+
+        struct Node { void* item; Node* next; };
+        FakeFile* p[7];
+        const struct { const char* name; uint32_t flags; } list[7] = {
+            {"Base.esm", 0x5}, {"MedA.esm", 0x405}, {"LightA.esl", 0x205}, {"Unticked.esp", 0x400}, {"MedB.esp", 0x404},
+            {"Full.esp", 0x4}, {"LightB.esp", 0x204}};
+        Node extra[6];
+        auto fill = [&](std::initializer_list<int> order) {
+            Node* n = (Node*)(dh + 0xfb0);
+            int k = 0;
+            for (int i : order) {
+                if (k) { n->next = &extra[k - 1]; n = n->next; }
+                n->item = p[i]; n->next = nullptr; k++;
+            }
+        };
+        for (int i = 0; i < 7; i++) {
+            p[i] = MakeFile(list[i].name, list[i].flags, 0xFF, 0);
+            *(uint32_t*)(p[i]->b + 0x32c) = 1u << i;
+        }
+        Coll keepColl = *live;
+        static void* arrA[16]; static void* arrB[16];
+        auto compile = [&] {
+            *live = {}; live->files = arrA; live->fcap = 16; live->small = arrB; live->scap = 16;
+            g_list.clear(); g_cdxFiles.clear(); g_attached = -1;
+            teb[0x58 / 8] = slots;
+            bool ok = ((bool (*)(void*, bool))A(0x140116c20))(dh, true);
+            teb[0x58 / 8] = keepSlots;
+            return ok;
+        };
+        fill({0, 1, 2, 3, 4, 5, 6});
+        Check("CompileFiles (whole): succeeds", compile(), 1);
+        Check("CompileFiles (whole): full array = Base, Full", live->fsize == 2 && arrA[0] == p[0] && arrA[1] == p[5], 1);
+        Check("CompileFiles (whole): light array = LightA, LightB", live->ssize == 2 && arrB[0] == p[2] && arrB[1] == p[6], 1);
+        Check("CompileFiles (whole): 2 mediums", mediumCount(), 2);
+        Check("  IDs: Base 00000801, Full 01000801", usual(p[0], 0x801) == 0x801 && usual(p[5], 0x801) == 0x01000801, 1);
+        Check("  IDs: LightA FE000801, LightB FE001801", usual(p[2], 0x801) == 0xFE000801 && usual(p[6], 0x801) == 0xFE001801, 1);
+        Check("  IDs: MedA FD000801, MedB FD010801", usual(p[1], 0x801) == 0xFD000801 && usual(p[4], 0x801) == 0xFD010801, 1);
+        Check("  the plugin that isn't ticked stays out", p[3]->b[0x370], 0xFF);
+        Check("  every loaded plugin opened once", g_list == "Base.esm|Full.esp|MedA.esm|MedB.esp|LightA.esl|LightB.esp|", 1);
+        Check("  record total: all six", *(uint32_t*)A(0x1458d3058), 0x7F - (1u << 3));
+        Check("  page cache asked for full plugins only", g_attached == 1 || g_attached == -1, 1);
+        if (!geomClash && !visClash && !landClash)
+            Check("  .cdx index of each plugin", g_cdxFiles == (esl ? "Base.esm=0|MedA.esm=FD|LightA.esl=FE|MedB.esp=1FD|Full.esp=1|LightB.esp=1FE|"
+                                                                    : "Base.esm=0|MedA.esm=FD|LightA.esl=FE|MedB.esp=1FD|Full.esp=1|LightB.esp=FE|"), 1);
+        compile();
+        Check("CompileFiles again without a clear: each medium listed once", mediumCount(), 2);
+        // The reload after a change in the mods menu: clear, other order, MedA gone
+        g.r14 = (uint64_t)dh; g.target = CallTarget(0x1401179fe); ((void (*)(Regs*))(thunkPage))(&g);
+        for (int i = 0; i < 7; i++) p[i]->b[0x370] = 0xFF;
+        fill({0, 6, 4, 2});
+        compile();
+        Check("CompileFiles after a clear: MedB is medium 00", mediumCount() == 1 && usual(p[4], 0x801) == 0xFD000801, 1);
+        Check("CompileFiles after a clear: LightB FE000801, LightA FE001801", usual(p[6], 0x801) == 0xFE000801 && usual(p[2], 0x801) == 0xFE001801, 1);
+        // The active plugin (one chosen in the Creation Kit way, flag 8) is added by the second check
+        g.target = CallTarget(0x1401179fe); ((void (*)(Regs*))(thunkPage))(&g);
+        for (int i = 0; i < 7; i++) p[i]->b[0x370] = 0xFF;
+        *(uint32_t*)(p[1]->b + 0x334) |= 8;
+        fill({0, 1, 4});
+        compile();
+        Check("CompileFiles: an active medium plugin comes last", mediumCount() == 2 && usual(p[1], 0x801) == 0xFD010801 && live->ssize == 0, 1);
+        *(void**)(dh + 0xfa8) = nullptr;
+        g.target = CallTarget(0x1401179fe); ((void (*)(Regs*))(thunkPage))(&g);
+        *live = keepColl;
+        *(uint32_t*)A(0x1467347b4) = 0;
+        for (size_t i = sizeof(mocks) / sizeof(mocks[0]); i-- > 0;) memcpy((void*)A(mocks[i].va), mocks[i].saved, 14);
+    }
+
+    // Random load orders, through the game's own AddCompiledFile, AdjustFormIDFileIndex, file lookups, SavePluginList and
+    // LoadPluginList: a record of any plugin must get an ID of its own, that ID must lead back to the plugin, and an ID
+    // saved in one load order must become the right one in the next, also if plugins were added, removed or reordered
+    {
+        struct Mock { uint64_t va; const void* fn; uint8_t saved[14]; } mocks[] = {
+            {0x140133420, (const void*)&FakeNothing, {}}, {0x140d098b0, (const void*)&FakeBufCtor, {}},
+            {0x140d09b30, (const void*)&SaveBufString, {}}, {0x140d09960, (const void*)&SaveBufFlush, {}},
+            {0x140d098d0, (const void*)&FakeNothing, {}}, {0x140d069a0, (const void*)&ReaderCtor, {}},
+            {0x140d06a10, (const void*)&FakeNothing, {}}, {0x140d06e20, (const void*)&ReaderBytes, {}},
+            {0x140d06c40, (const void*)&ReaderString, {}}, {0x140d069d0, (const void*)&FakeNothing, {}},
+            {0x140115390, (const void*)&FindListed, {}}, {0x140cd9da0, (const void*)&FakeNothing, {}},
+            {0x141b41d40, (const void*)&FakeSelf, {}}, {0x141b41e40, (const void*)&FakeNothing, {}},
+            {0x141b41e60, (const void*)&FakeNothing, {}}, {0x141b111f0, (const void*)&FakeNothing, {}},
+            {0x141b55bd0, (const void*)&FakeNothing, {}}};
+        for (Mock& m : mocks) { memcpy(m.saved, (void*)A(m.va), 14); AbsJmpAt((uint8_t*)A(m.va), m.fn); }
+        uint32_t seed = 12345;
+        auto rnd = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+        std::vector<FakeFile*> pool;
+        for (int i = 0; i < 90; i++) {
+            char name[32]; snprintf(name, sizeof(name), "Pool%02d.esp", i);
+            pool.push_back(MakeFile(name, i % 3 == 0 ? 0x4 : i % 3 == 1 ? 0x204 : 0x404, 0xFF, 0));
+        }
+        auto own = [](FakeFile* f) { uint32_t fl = *(uint32_t*)(f->b + 0x334); return fl & 0x200 ? 0xFFFu : fl & 0x400 ? 0xFFFFu : 0xFFFFFFu; };
+        Coll keepColl = *live;
+        static void* a1[256]; static void* a2[256]; static void* b1[256]; static void* b2[256];
+        auto order = [&] {
+            g.r14 = (uint64_t)dh; g.target = CallTarget(0x1401179fe); ((void (*)(Regs*))(thunkPage))(&g);
+            for (FakeFile* f : pool) f->b[0x370] = 0xFF;
+            *live = {}; live->files = a1; live->fcap = 256; live->small = a2; live->scap = 256;
+            std::vector<FakeFile*> pick = pool;
+            for (size_t i = pick.size(); i-- > 1;) std::swap(pick[i], pick[rnd((uint32_t)i + 1)]);
+            pick.resize(1 + rnd((uint32_t)pick.size()));
+            for (FakeFile* f : pick) addCompiled(dh, f);
+            g_all = pick;
+            return pick;
+        };
+        int badID = 0, badLookup = 0, badSave = 0, badOldSave = 0, badGone = 0, badSum = 0, records = 0;
+        for (int round = 0; round < 3000; round++) {
+            std::vector<FakeFile*> before = order();
+            std::vector<std::pair<FakeFile*, uint32_t>> ids;   // plugin, own ID
+            std::vector<uint32_t> live1;
+            for (FakeFile* f : before) {
+                uint32_t id = (rnd(0x7FFFFF) * 2 + 1) & own(f), full = 0x01000000 | id;
+                adjust(f, &full);
+                for (uint32_t other : live1) badID += other == full;
+                badLookup += collLookup(live, full) != f || compiledLookup(dh, full) != f;
+                badSum += usual(f, id) != full;
+                ids.push_back({f, id}); live1.push_back(full);
+            }
+            // the save, as this version writes it, and as beta 4 did: mediums between the lights, in load order
+            g_buffer.assign(0x4000, 0);
+            ((void (*)(void*, void*))A(0x140cdf570))(nullptr, nullptr);
+            std::string newSave = g_saved, oldSave;
+            std::vector<const char*> medNames;
+            {
+                uint16_t n = 0;
+                std::string small;
+                oldSave += (char)live->fsize;
+                auto put = [](std::string& o, FakeFile* f) { const char* s = (char*)f->b + 0x70; uint16_t l = (uint16_t)strlen(s); o.append((char*)&l, 2); o += s; };
+                for (uint32_t i = 0; i < live->fsize; i++) put(oldSave, (FakeFile*)a1[i]);
+                for (size_t i = 0; i < before.size(); i++) {
+                    if (own(before[i]) == 0xFFFFFF) continue;
+                    if (own(before[i]) == 0xFFFF) medNames.push_back((char*)before[i]->b + 0x70);
+                    put(small, before[i]); n++;
+                }
+                oldSave.append((char*)&n, 2); oldSave += small;
+            }
+            std::vector<uint32_t> old4 = live1;   // beta 4's light IDs count the mediums before them
+            for (size_t i = 0, at = 0; i < before.size(); i++) {
+                if (own(before[i]) == 0xFFFFFF) continue;
+                if (own(before[i]) == 0xFFF) old4[i] = 0xFE000000 | (uint32_t)at << 12 | ids[i].second;
+                at++;
+            }
+            std::vector<FakeFile*> after = order();
+            setSaveNames(medNames.data(), (uint32_t)medNames.size());
+            for (int version = 0; version < 2; version++) {
+                g_saved = version ? oldSave : newSave;
+                Coll saved = {}; saved.files = b1; saved.fcap = 256; saved.small = b2; saved.scap = 256;
+                static uint8_t missing[0x100]; static void* missingNames[256];
+                memset(missing, 0, sizeof(missing));
+                *(void***)(missing + 8) = missingNames; *(uint32_t*)(missing + 0x10) = 256;
+                Coll* sc = &saved;
+                // the arrays are emptied by a function that is replaced here, so they start out "null" and get their storage back
+                saved.files = nullptr; saved.small = nullptr;
+                g_storage[0] = b1; g_storage[1] = b2;
+                AbsJmpAt((uint8_t*)A(0x140d06a10), (const void*)&ReaderOpen);
+                g_loading = sc;
+                ((bool (*)(void*, void*, void*))A(0x140cdf6d0))(sc, nullptr, missing);
+                for (size_t i = 0; i < ids.size(); i++) {
+                    FakeFile* f = ids[i].first;
+                    bool there = false;
+                    for (FakeFile* x : after) there |= x == f;
+                    uint32_t want = 0;
+                    if (there) { want = ids[i].second; adjust(f, &want); }
+                    uint32_t got = convert(sc, version ? old4[i] : live1[i]);
+                    if (got != want) { if (!there) badGone++; else if (version) badOldSave++; else badSave++; }
+                    records++;
+                }
+            }
+            setSaveNames(nullptr, 0);
+        }
+        printf("  3000 random load orders, %d saved IDs\n", records);
+        Check("random orders: no two records share an ID", badID, 0);
+        Check("random orders: every ID leads back to its plugin", badLookup, 0);
+        Check("random orders: the index fields give the same IDs", badSum, 0);
+        Check("random orders: IDs from a save of this version", badSave, 0);
+        Check("random orders: IDs from a save of beta 4", badOldSave, 0);
+        Check("random orders: IDs of removed plugins are dropped", badGone, 0);
+        g.target = CallTarget(0x1401179fe); ((void (*)(Regs*))(thunkPage))(&g);
+        *live = keepColl;
+        for (size_t i = sizeof(mocks) / sizeof(mocks[0]); i-- > 0;) memcpy((void*)A(mocks[i].va), mocks[i].saved, 14);
+    }
+
     // Reload in another order, without MediumOne
     m1->b[0x370] = 0xFF;
     addCompiled(dh, m2);
@@ -637,8 +891,8 @@ int main(int argc, char** argv) {
     Check("  CF from cmp r12d, r14d", cf, 1);
     Check("cdx key: index 2A -> 2A << 56", keyThunk(0x2A, key, &cf), 0x2A00000000000000ULL);
     Check("  CF from cmp r12d, r14d", cf, 1);
-    Check("cdx movzx 1 -> mov edx, eax", memcmp((void*)0x140116e97, "\x89\xC2\x90", 3) == 0, 1);
-    Check("cdx movzx 2 -> mov edx, eax", memcmp((void*)0x140116f44, "\x89\xC2\x90", 3) == 0, 1);
+    Check("cdx movzx 1 -> mov edx, eax", memcmp((void*)A(0x140116e97), "\x89\xC2\x90", 3) == 0, 1);
+    Check("cdx movzx 2 -> mov edx, eax", memcmp((void*)A(0x140116f44), "\x89\xC2\x90", 3) == 0, 1);
 
     // 12b. CDX::GetRefrKeys (0x14035deb0), the game's own code with its B-tree and array helpers replaced. The load task
     // comes in with the cell's (or, for a preload, the worldspace's) form ID; the function swaps in the cell's object ID
@@ -677,34 +931,35 @@ int main(int argc, char** argv) {
     Check(esl ? "precombine name: light FE012ABC -> ABC (as ESLTerrainFix did)" : "precombine name: light FE012ABC -> 012ABC (unchanged)",
           plid(0xFE012ABC, light), esl ? 0xABC : 0x012ABC);
     Check("precombine name: full 2A00ABCD -> 00ABCD", plid(0x2A00ABCD, full), 0x00ABCD);
-    Check("precombine region jumps to its cave", *(uint8_t*)0x14036a265, 0xE8);
+    Check("precombine region jumps to its cave", *(uint8_t*)A(0x14036a265), 0xE8);
 
     if (geomClash) {
-        Check("FaceGeom clash: site left as the other plugin left it", memcmp((void*)0x1405b9004, "\xE8\x77\x8F\xB7\xFF\xB9\xFF\xFF\xFF\x01", 10) == 0, 1);
-        Check("FaceGeom clash: core patches still installed (AdjustFormIDFileIndex)", *(uint8_t*)0x140131fa0, 0xE9);
+        Check("FaceGeom clash: site left as the other plugin left it", memcmp((void*)A(0x1405b9004), "\xE8\x77\x8F\xB7\xFF\xB9\xFF\xFF\xFF\x01", 10) == 0, 1);
+        Check("FaceGeom clash: core patches still installed (AdjustFormIDFileIndex)", *(uint8_t*)A(0x140131fa0), 0xE9);
     } else
     // 14. FaceGeom NIF name (TESNPC::GetFaceGenGeomFileName): run the game's code from the patched call at 1405B9004
     // to 1405B902A, where ecx holds the masked ID (a temporary "mov eax, ecx; ret" stops it there)
     {
-        Check("FaceGeom site: call to mask code", *(uint8_t*)0x1405b9004, 0xE8);
-        Check("FaceGeom site: then xor eax, eax", memcmp((void*)0x1405b9009, "\x31\xC0", 2) == 0, 1);
-        Check("FaceGeom site: then 3 nops", memcmp((void*)0x1405b900b, "\x90\x90\x90", 3) == 0, 1);
-        Check("FaceGeom site: game code after it unchanged", memcmp((void*)0x1405b900e, "\xBA\xFF\x0F\x00\x00\x84\xC0", 7) == 0, 1);
+        Check("FaceGeom site: call to mask code", *(uint8_t*)A(0x1405b9004), 0xE8);
+        Check("FaceGeom site: then xor eax, eax", memcmp((void*)A(0x1405b9009), "\x31\xC0", 2) == 0, 1);
+        Check("FaceGeom site: then 3 nops", memcmp((void*)A(0x1405b900b), "\x90\x90\x90", 3) == 0, 1);
+        Check("FaceGeom site: game code after it unchanged", memcmp((void*)A(0x1405b900e), "\xBA\xFF\x0F\x00\x00\x84\xC0", 7) == 0, 1);
         uint8_t keep3[3];
-        memcpy(keep3, (void*)0x1405b902a, 3);
-        memcpy((void*)0x1405b902a, "\x89\xC8\xC3", 3);
+        memcpy(keep3, (void*)A(0x1405b902a), 3);
+        memcpy((void*)A(0x1405b902a), "\x89\xC8\xC3", 3);
         // thunk: rcx = file, edx = NPC form ID -> rdi = file, ebx = form ID; call 1405B9004; returns eax
         static const uint8_t th[] = {0x53, 0x57, 0x48,0x83,0xEC,0x20, 0x48,0x89,0xCF, 0x89,0xD3,
                                      0x48,0xB8, 0x04,0x90,0x5B,0x40,0x01,0,0,0, 0xFF,0xD0,
                                      0x48,0x83,0xC4,0x20, 0x5F, 0x5B, 0xC3};
         memcpy(g_thunks + 0x100, th, sizeof(th));
+        { uint64_t to = A(0x1405b9004); memcpy(g_thunks + 0x100 + 13, &to, 8); }
         typedef uint32_t (*GeomThunk_t)(void* file, uint32_t id);
         GeomThunk_t geom = (GeomThunk_t)(g_thunks + 0x100);
         Check("FaceGeom name: medium NPC FD01F00D -> 0000F00D", geom(m2, 0xFD01F00D), 0xF00D);
         Check("FaceGeom name: light NPC FE012ABC -> 00000ABC (as vanilla)", geom(light, 0xFE012ABC), 0xABC);
         Check("FaceGeom name: full NPC 03ABCDEF -> 00ABCDEF (as vanilla)", geom(full, 0x03ABCDEF), 0xABCDEF);
         Check("FaceGeom name: base game NPC 0001F4DA -> 0001F4DA (as vanilla)", geom(full, 0x0001F4DA), 0x01F4DA);
-        memcpy((void*)0x1405b902a, keep3, 3);
+        memcpy((void*)A(0x1405b902a), keep3, 3);
     }
 
     // 15. F4SE co-save counters (from the F4SE resolve checks earlier)
@@ -738,27 +993,27 @@ int main(int argc, char** argv) {
                                            0x140405a9d, 0x140410ad9, 0x140410b64, 0x1407d1d0f, 0x140d2422c};
         static const uint64_t precomb[4] = {0x1403b47da, 0x1403b4949, 0x1403cc9c0, 0x1403cca88};
         for (uint64_t va : precomb)
-            Check("previs map: precombine site still calls UpdateIDto3DMap", (uintptr_t)CallTarget(va), 0x142809160);
+            Check("previs map: precombine site still calls UpdateIDto3DMap", (uintptr_t)CallTarget(va), A(0x142809160));
         if (visClash) {
             for (uint64_t va : sites)
                 if (va != 0x140405a9d)
-                    Check("previs map clash: other sites left unpatched", (uintptr_t)CallTarget(va), 0x142809160);
-            Check("previs map clash: changed site left as found", *(uint8_t*)0x140405a9d, 0x90);
+                    Check("previs map clash: other sites left unpatched", (uintptr_t)CallTarget(va), A(0x142809160));
+            Check("previs map clash: changed site left as found", *(uint8_t*)A(0x140405a9d), 0x90);
         } else {
             void* cave = CallTarget(sites[0]);
             bool same = true;
             for (uint64_t va : sites)
-                if (va != 0x1403a1a3b) same &= CallTarget(va) == cave && (uintptr_t)cave != 0x142809160;
+                if (va != 0x1403a1a3b) same &= CallTarget(va) == cave && (uintptr_t)cave != A(0x142809160);
             Check("previs map: the 9 sites other than Attach3D go to the FD filter", same, 1);
             Check(landClash ? "previs map clash: Attach3D goes to the FD filter too" : "previs map: Attach3D goes to the terrain hook",
                   CallTarget(0x1403a1a3b) == cave, landClash);
-            Check("previs map: Attach3D's site is not left as shipped", (uintptr_t)CallTarget(0x1403a1a3b) != 0x142809160, 1);
-            Check("previs map: water-remove site is still a tail jump", *(uint8_t*)0x140410b64, 0xE9);
-            Check("previs map: the other 9 are still calls", *(uint8_t*)0x1404017fa == 0xE8 && *(uint8_t*)0x14039cf37 == 0xE8, 1);
+            Check("previs map: Attach3D's site is not left as shipped", (uintptr_t)CallTarget(0x1403a1a3b) != A(0x142809160), 1);
+            Check("previs map: water-remove site is still a tail jump", *(uint8_t*)A(0x140410b64), 0xE9);
+            Check("previs map: the other 9 are still calls", *(uint8_t*)A(0x1404017fa) == 0xE8 && *(uint8_t*)A(0x14039cf37) == 0xE8, 1);
             // stand-in for UpdateIDto3DMap: mov eax, 12345678h; ret
             uint8_t keep6[6];
-            memcpy(keep6, (void*)0x142809160, 6);
-            memcpy((void*)0x142809160, "\xB8\x78\x56\x34\x12\xC3", 6);
+            memcpy(keep6, (void*)A(0x142809160), 6);
+            memcpy((void*)A(0x142809160), "\xB8\x78\x56\x34\x12\xC3", 6);
             typedef uint32_t (*Vis_t)(uint32_t id, void* obj);
             Vis_t vis = (Vis_t)cave;
             typedef long (*Cnt_t)();
@@ -772,26 +1027,27 @@ int main(int argc, char** argv) {
             Check("previs map: base game 0001F4DA registered", vis(0x0001F4DA, nullptr), 0x12345678);
             Check("previs map: created FF000ABC registered", vis(0xFF000ABC, nullptr), 0x12345678);
             Check("previs map: counter unchanged by others", cnt() - c0, 2);
-            memcpy((void*)0x142809160, keep6, 6);
-            if (landClash) Check("terrain clash: changed site left as found", *(uint8_t*)0x1403a1a59, 0x90);
+            memcpy((void*)A(0x142809160), keep6, 6);
+            if (landClash) Check("terrain clash: changed site left as found", *(uint8_t*)A(0x1403a1a59), 0x90);
             else {
                 // Run the game's own code in TESObjectLAND::Attach3D, 1403A1984 to 1403A1A5E, on a fake LAND, with the
                 // four visibility functions replaced by stand-ins
                 static const uint64_t fns[4] = {0x142809160, 0x1427af460, 0x142809310, 0x142809720};
                 void* fakes[4] = {(void*)&FakeUpdateMap, (void*)&FakeRegisterDynamic, (void*)&FakeCallbackForID, (void*)&FakeCallbackForObj};
                 uint8_t keep[5][14];
-                for (int i = 0; i < 4; i++) { memcpy(keep[i], (void*)fns[i], 14); AbsJmpAt((uint8_t*)fns[i], fakes[i]); }
+                for (int i = 0; i < 4; i++) { memcpy(keep[i], (void*)A(fns[i]), 14); AbsJmpAt((uint8_t*)A(fns[i]), fakes[i]); }
                 static const uint8_t in[] = {0x53, 0x55, 0x56, 0x57, 0x41,0x54, 0x41,0x55, 0x41,0x56, 0x41,0x57,   // push all
                     0x48,0x81,0xEC,0x08,0x02,0,0, 0x48,0x8D,0xAC,0x24,0,1,0,0, 0x48,0x89,0xCE,   // sub rsp, 208h; lea rbp, [rsp+100h]; mov rsi, rcx
                     0x48,0xB8, 0x84,0x19,0x3A,0x40,0x01,0,0,0, 0xFF,0xE0};                       // mov rax, 1403A1984h; jmp rax
                 static const uint8_t out[] = {0x48,0x81,0xC4,0x08,0x02,0,0, 0x41,0x5F, 0x41,0x5E, 0x41,0x5D, 0x41,0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3};
                 memcpy(g_thunks + 0x200, in, sizeof(in));
+                { uint64_t to = A(0x1403a1984); memcpy(g_thunks + 0x200 + sizeof(in) - 10, &to, 8); }
                 memcpy(g_thunks + 0x280, out, sizeof(out));
-                memcpy(keep[4], (void*)0x1403a1a5e, 14);
-                AbsJmpAt((uint8_t*)0x1403a1a5e, g_thunks + 0x280);
+                memcpy(keep[4], (void*)A(0x1403a1a5e), 14);
+                AbsJmpAt((uint8_t*)A(0x1403a1a5e), g_thunks + 0x280);
                 uint8_t* visData = (uint8_t*)calloc(1, 64);
-                void* keepData = *(void**)0x1458d0aa8;
-                *(void**)0x1458d0aa8 = visData;
+                void* keepData = *(void**)A(0x1458d0aa8);
+                *(void**)A(0x1458d0aa8) = visData;
                 uint8_t* landNode = (uint8_t*)calloc(1, 0x200);
                 void* children[4] = {nullptr, nullptr, landNode, nullptr};
                 uint8_t* node = (uint8_t*)calloc(1, 0x200);          // the cell's 3D: child 2 is the land node
@@ -828,9 +1084,9 @@ int main(int argc, char** argv) {
                 *(uint16_t*)(node + 0x132) = 0;                      // no land node
                 run(0xFD010802, 0xFD010801, 0);
                 Check("terrain: medium LAND without a node: nothing registered", !g_vis.dynObj && !g_vis.cbObj && !g_vis.cbId, 1);
-                *(void**)0x1458d0aa8 = keepData;
-                memcpy((void*)0x1403a1a5e, keep[4], 14);
-                for (int i = 0; i < 4; i++) memcpy((void*)fns[i], keep[i], 14);
+                *(void**)A(0x1458d0aa8) = keepData;
+                memcpy((void*)A(0x1403a1a5e), keep[4], 14);
+                for (int i = 0; i < 4; i++) memcpy((void*)A(fns[i]), keep[i], 14);
             }
         }
     }
