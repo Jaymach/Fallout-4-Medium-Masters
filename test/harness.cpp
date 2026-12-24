@@ -120,6 +120,12 @@ static bool EslLabel(const uint8_t* form, uint32_t label) {   // its FormMatches
     if ((id >> 24) == 0xFE && g_eslScope) return (label & 0xFFFFFF) == (id & 0xFFF);
     return ((id ^ label) & 0xFFFFFF) == 0;
 }
+// Its first release, 1.0.0, replaced only this check, for the whole game ("esl100" mode)
+static bool Esl100Label(const uint8_t* form, uint32_t label) {
+    uint32_t id = *(const uint32_t*)(form + 0x14);
+    if ((id >> 24) == 0xFE) return (label & 0xFFFFFF) == (id & 0xFFF);
+    return ((id ^ label) & 0xFFFFFF) == 0;
+}
 static bool EslSeek(void*, void*) { return false; }
 static bool EslWorld(void*, int32_t, int32_t, void**, uint32_t*) { return false; }
 static const uint8_t kEslEbp[] = {0x50,0x89,0xE8,0xC1,0xE8,0x18,0x3D,0xFE,0,0,0,0x58,0x75,0x07,0x81,0xE5,0xFF,0x0F,0,0,0xC3,0x81,0xE5,0xFF,0xFF,0xFF,0,0xC3};
@@ -216,6 +222,7 @@ int main(int argc, char** argv) {
     }
     printf("mapped %s (%zu bytes) at %p\n", argv[1], imageSize, img);
     const bool esl = argc > 4 && strcmp(argv[4], "esl") == 0;
+    const bool esl100 = argc > 4 && strcmp(argv[4], "esl100") == 0;
     const bool geomClash = argc > 4 && strcmp(argv[4], "geomclash") == 0;
     const bool visClash = argc > 4 && strcmp(argv[4], "visclash") == 0;
     const bool landClash = argc > 4 && strcmp(argv[4], "landclash") == 0;
@@ -231,6 +238,9 @@ int main(int argc, char** argv) {
     if (esl) {
         if (!ApplyEslTerrainFix(g_base + imageSize)) { printf("cannot place ESLTerrainFix stubs\n"); return 2; }
         printf("mode: ESLTerrainFix 1.2 patched first\n");
+    } else if (esl100) {
+        AbsJmpAt((uint8_t*)A(0x1401547e0), (void*)&Esl100Label);
+        printf("mode: ESLTerrainFix 1.0.0 patched first\n");
     } else printf("mode: MediumMasters alone\n");
     MakeThunks();
 
@@ -855,10 +865,14 @@ int main(int argc, char** argv) {
     setScope(true);
     Check("label, medium scope: medium FD01F00D vs 0100F00D -> match", label(0xFD01F00D, 0x0100F00D), 1);
     Check("label, medium scope: medium FD01F00D vs 0100F00E -> no match", label(0xFD01F00D, 0x0100F00E), 0);
-    Check("label, medium scope: light FE012ABC vs 01000ABC -> unchanged (no match)", label(0xFE012ABC, 0x01000ABC), 0);
+    Check(esl100 ? "label, medium scope: light FE012ABC vs 01000ABC -> ESLTerrainFix 1.0.0 match"
+                 : "label, medium scope: light FE012ABC vs 01000ABC -> unchanged (no match)", label(0xFE012ABC, 0x01000ABC), esl100);
     Check("label, medium scope: full 03001234 vs 05001234 -> match", label(0x03001234, 0x05001234), 1);
     Check("label, medium scope: full 03001234 vs 05001235 -> no match", label(0x03001234, 0x05001235), 0);
     setScope(false);
+    if (esl100) Check("label, no scope: light FE012ABC vs 01000ABC -> ESLTerrainFix 1.0.0 match", label(0xFE012ABC, 0x01000ABC), 1);
+    Check("terrain call 1 is hooked", (uintptr_t)CallTarget(0x1403a0a8f) != A(0x140130a20), 1);
+    Check("terrain call 2 is hooked", (uintptr_t)CallTarget(0x1403a0b3f) != A(0x140492d60), 1);
     if (esl) {
         g_eslScope = true;
         Check("label, ESL scope: light FE012ABC vs 01000ABC -> ESLTerrainFix match", label(0xFE012ABC, 0x01000ABC), 1);

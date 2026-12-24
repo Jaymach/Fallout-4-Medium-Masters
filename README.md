@@ -183,7 +183,7 @@ bPrecombinesPrevis=1
 ```
 
 Each group is checked byte for byte on its own: every site must hold either the 1.10.163 bytes or ESLTerrainFix 1.2's
-patch. If one doesn't, only that group is skipped and the log says so. The log also says whether ESLTerrainFix was
+patch (for terrain also that of ESLTerrainFix 1.0.0, which patched only one of the three sites). If one doesn't, only that group is skipped and the log says so. The log also says whether ESLTerrainFix was
 found and chained to.
 
 For precombines and previs in a medium plugin, generate them in the Creation Kit while it is an ordinary plugin, with
@@ -231,7 +231,7 @@ never be committed. Build `test/harness.cpp` with `-Wl,--image-base,0x10000000`,
 `f4se_1_10_163_fake.dll` (`-shared`) next to `MediumMasters_test.dll`. Run it on Windows or under Wine:
 
 ```
-harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash|achievements] [base address]
+harness.exe <unpacked Fallout4.exe> <MediumMasters_test.dll> <output folder> [plain|esl|geomclash|visclash|landclash|achievements|esl100] [base address]
 ```
 
 The base address (such as `0x7FF6A0000000`) maps the game somewhere else than at 140000000 and applies its relocations, as
@@ -239,7 +239,8 @@ Windows does. Run `plain` and `esl` that way too: a patch that forgets to reloca
 
 `plain` tests MediumMasters alone, `esl` applies ESLTerrainFix 1.2's patches first, and `geomclash`, `visclash` and
 `landclash` simulate another plugin having patched the FaceGen mesh site, a previs map site or the terrain callback site
-first. `achievements` applies the achievements patch of Buffout 4 and Addictol first. The output folder receives the log
+first. `achievements` applies the achievements patch of Buffout 4 and Addictol first, `esl100` that of
+ESLTerrainFix 1.0.0. The output folder receives the log
 and dumps of the patched game code: keep them private, as they contain game code.
 
 ## Known issues

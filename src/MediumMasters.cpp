@@ -1531,8 +1531,10 @@ static void ApplyDeferred() {
     else {
         uintptr_t label = Addr(0x1401547e0), seek = Addr(0x1403a0a8f), world = Addr(0x1403a0b3f);
         uintptr_t seekT = Rel32Target(seek, 0xE8), worldT = Rel32Target(world, 0xE8);
-        bool orig = BytesAt(label, "8b411433c2a9ffffff000f94c0c3") && seekT == Addr(0x140130a20) && worldT == Addr(0x140492d60);
-        bool esl = IsAbsJump(label) && seekT && IsAbsJump(seekT) && worldT && IsAbsJump(worldT);
+        // ESLTerrainFix 1.0.0 replaced only the label check; from 1.1.0 on it wraps the two calls as well
+        bool callsOrig = seekT == Addr(0x140130a20) && worldT == Addr(0x140492d60);
+        bool orig = BytesAt(label, "8b411433c2a9ffffff000f94c0c3") && callsOrig;
+        bool esl = IsAbsJump(label) && (callsOrig || (seekT && IsAbsJump(seekT) && worldT && IsAbsJump(worldT)));
         if (!orig && !esl) Log("ERROR: terrain sites match neither 1.10.163 nor ESLTerrainFix; medium terrain fix not installed");
         else if ((g_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) Log("ERROR: no TLS slot; medium terrain fix not installed");
         else {
@@ -1547,7 +1549,11 @@ static void ApplyDeferred() {
                 for (int i = 0; i < 8; i++) v.push_back((uint8_t)(t >> (8 * i)));
                 WriteBytes(label, v);                                   // same 14-byte form ESLTerrainFix used
             } else Write5(0x1401547e0, 0xE9, AbsJumpStub((void*)&Hook_FormMatchesGroupLabel));
-            Log("medium terrain fix installed%s", esl ? " (chained to ESLTerrainFix for other plugins)" : "");
+            Log("medium terrain fix installed%s", !esl ? "" : callsOrig ? " (chained to ESLTerrainFix 1.0.0 for other plugins)"
+                                                                        : " (chained to ESLTerrainFix for other plugins)");
+            if (esl && callsOrig)
+                Log("ESLTerrainFix 1.0.0 is installed: it changes a check the whole game uses and can hide NPCs that light plugins "
+                    "add; update it to 1.2.0");
         }
     }
 
