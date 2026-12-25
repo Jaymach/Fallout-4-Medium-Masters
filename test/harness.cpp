@@ -138,9 +138,18 @@ static const uint8_t kEslEdi[] = {0x50,0x89,0xF8,0xC1,0xE8,0x18,0x3D,0xFE,0,0,0,
 static const uint8_t kEslOwner[] = {0x4C,0x89,0x7C,0x24,0x48,0x89,0xCA,0xC1,0xEA,0x18,0x81,0xFA,0xFE,0,0,0,0x75,0x0E,0x8B,0x96,0x34,0x01,0,0,0x81,0xE2,0,0xF0,0xFF,0,0x09,0xD1,0xC3};
 static uint8_t* g_eslStubs = nullptr;
 // The previs door set hashes its key with this: note the key
-static uint32_t g_findID = 0, g_extCount[2], g_extCalls = 0, g_extGood = 0;
+static uint32_t g_extCount[2], g_extCalls = 0, g_extGood = 0;
 static FakeFile* g_extFirst = nullptr;
-static bool FakeFindRef(void*, uint32_t id) { g_findID = id; return true; }
+// The records FindReferenceInFile reads: the cell's group, then two references with these IDs, as ReadFormHeader leaves them
+static uint32_t g_readIDs[2], g_read = 0;
+static bool FakeNextForm(uint8_t* file, uint8_t) {
+    if (g_read > 2) return false;
+    memcpy(file + 0x29c, g_read ? "REFR" : "GRUP", 4);
+    *(uint32_t*)(file + 0x2a0) = g_read ? 0x20 : 0x18 + 2 * 0x38;   // size; a group's includes its own header
+    if (g_read) *(uint32_t*)(file + 0x2a8) = g_readIDs[g_read - 1];
+    g_read++;
+    return true;
+}
 // Finds the cell only when it is given the medium list, as the game's function would
 static void* FakeExtCell(uint8_t* dh, const char* name, int32_t* x, int32_t* y) {
     if (g_extCalls < 2) g_extCount[g_extCalls] = *(uint32_t*)(dh + 0xfd0);
@@ -338,6 +347,37 @@ int main(int argc, char** argv) {
         {"Adjust medium1 own record 00000801 -> FD010801", m2, 0x00000801, 0xFD010801},
     };
     for (auto& t : adj) { uint32_t id = t.in; adjust(t.file, &id); Check(t.what, id, t.want); }
+
+    // 1b. References that aren't loaded: the game's FindReferenceInFile, through its two calls, on record IDs that went
+    // through AdjustFormIDFileIndex as in ReadFormHeader. Medium 01 on purpose: with 00, a lost index doesn't show
+    {
+        uint8_t saved[14];
+        void* cellType = (void*)A(0x1436d6dc8);
+        void* groupType = (void*)A(0x1436d6810);
+        uint32_t savedCell = *(uint32_t*)cellType, savedGroup = *(uint32_t*)groupType;
+        memcpy(cellType, "CELL", 4);
+        memcpy(groupType, "GRUP", 4);
+        memcpy(saved, (void*)A(0x140130f70), 14);
+        AbsJmpAt((uint8_t*)A(0x140130f70), (void*)&FakeNextForm);
+        for (uintptr_t va : {(uintptr_t)0x14018cc95, (uintptr_t)0x14018ccd4}) {
+            auto find = (bool (*)(void*, uint32_t))CallTarget(va);
+            auto finds = [&](FakeFile* f, uint32_t stored, uint32_t wanted) {
+                FakeFile file = *f;
+                memcpy(file.b + 0x29c, "CELL", 4);
+                g_readIDs[0] = stored + 1; g_readIDs[1] = stored; g_read = 0;
+                for (uint32_t& id : g_readIDs) adjust(f, &id);
+                return (uint32_t)find(&file, wanted);
+            };
+            Check("unloaded ref: medium 01's 0100F00D is found as FD01F00D", finds(m2, 0x0100F00D, 0xFD01F00D), 1);
+            Check("unloaded ref: medium 00's 01008123 is found as FD008123", finds(m1, 0x01008123, 0xFD008123), 1);
+            Check("unloaded ref: full 05001234 is found as 03001234", finds(full, 0x05001234, 0x03001234), 1);
+            Check("unloaded ref: light 01000ABC is found as FE000ABC", finds(light, 0x01000ABC, 0xFE000ABC), 1);
+            Check("unloaded ref: FD01F00F isn't found where it isn't", finds(m2, 0x0100F00D, 0xFD01F00F), 0);
+        }
+        memcpy(cellType, &savedCell, 4);
+        memcpy(groupType, &savedGroup, 4);
+        memcpy((void*)A(0x140130f70), saved, 14);
+    }
 
     // 2. Collection lookup (0x140128bb0) and GetCompiledFileForFormID (0x14011ae30)
     typedef void* (*Lookup_t)(void*, uint32_t);
@@ -920,7 +960,7 @@ int main(int argc, char** argv) {
     Check("previs: full 2A00ABCD -> 00ABCD", ecxThunk(0x2A00ABCD, previs), 0x00ABCD);
     Check("previs: full 0001F4DA -> 01F4DA", ecxThunk(0x0001F4DA, previs), 0x01F4DA);
 
-    // 11b. Previs doors, with the game's own functions: an open door is filed (0x1427b0320) under the key that the lookup by
+    // 11b. Previs doors, with the game's own functions: a door is filed (0x1427b0320) under the key that the lookup by
     // the .uvd's ID (0x1427b0800) uses, where the ID is as in the plugin, without the medium index
     {
         uint8_t saved[14];
@@ -938,20 +978,10 @@ int main(int argc, char** argv) {
         memcpy((void*)A(0x141b107a0), saved, 14);
     }
 
-    // 11c. References that aren't loaded, and coc to an exterior cell, through the calls in the game
+    // 11c. coc to an exterior cell, through the calls in the game
     {
         auto callee = [](uintptr_t va) { return A(va) + 5 + *(int32_t*)(A(va) + 1); };
-        uint8_t saved[14], saved2[14];
-        memcpy(saved, (void*)A(0x1403bd030), 14);
-        AbsJmpAt((uint8_t*)A(0x1403bd030), (void*)&FakeFindRef);
-        for (uintptr_t va : {(uintptr_t)0x14018cc95, (uintptr_t)0x14018ccd4}) {
-            auto find = (bool (*)(void*, uint32_t))callee(va);
-            auto asked = [&](uint32_t id) { g_findID = 0; find(m2, id); return g_findID & 0xFFFFFF; };
-            Check("unloaded ref: medium FD01F00D is looked for as 00F00D", asked(0xFD01F00D), 0x00F00D);
-            Check("unloaded ref: full 2A01ABCD as before", asked(0x2A01ABCD), 0x01ABCD);
-            Check("unloaded ref: light FE012ABC as before", asked(0xFE012ABC), 0x012ABC);
-        }
-        memcpy((void*)A(0x1403bd030), saved, 14);
+        uint8_t saved2[14];
         memcpy(saved2, (void*)A(0x140112fb0), 14);
         AbsJmpAt((uint8_t*)A(0x140112fb0), (void*)&FakeExtCell);
         for (uintptr_t va : {(uintptr_t)0x140d3f65d, (uintptr_t)0x140e9a9f3}) {

@@ -176,12 +176,10 @@ code. Without ESLTerrainFix, everything that isn't medium runs the game's origin
 - **.cdx**: a medium plugin's index is `FD | medium index << 8`, and its keys get the medium index in bits 48-55, so
   they match the runtime FormIDs. The cell IDs the game reads back from it get their medium index again; up to beta 3
   they didn't, so only the first medium plugin's precombined meshes in new cells could load.
-- **Doors with previs**: the game keeps a set of open doors, keyed by form ID, and looks a door up there by the ID in the
-  `.uvd`, which has no medium index. A medium door is now filed under its 4-digit ID, so previs sees it open (site
-  0x1427B0337). Up to beta 6 it was never found, and what is behind an open medium door could stay hidden.
-- **References that aren't loaded**: when a quest or location needs a reference in a cell that isn't loaded, the game looks
-  for it in the plugin by the lower 24 bits of its form ID, which for a medium plugin include its index. It is now looked
-  for by its 4-digit ID (calls at 0x14018CC95 and 0x14018CCD4). Up to beta 7 only the first medium plugin's were found.
+- **Doors with previs**: the game keeps a set of closed doors, keyed by form ID, and looks a door up there by the ID in the
+  `.uvd`, which has no medium index. A medium door is now filed under its 4-digit ID, so previs sees it closed (site
+  0x1427B0337). Up to beta 6 only the first medium plugin's closed doors were found; the others counted as open, so the
+  game drew what is behind them.
 - **`coc` to an exterior cell by name**: the game searches full plugins only; medium ones are now searched after them
   (calls at 0x140D3F65D and 0x140E9A9F3). Console `help` still doesn't list the cells of light or medium plugins.
 

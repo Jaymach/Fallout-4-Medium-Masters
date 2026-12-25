@@ -1391,16 +1391,17 @@ static void AbsJump(Code& c, uintptr_t target) {
 static bool s_corePatched = false;
 static bool s_deferredDone = false;
 
-// Doors with previs. The game keeps a set of the doors that are open (0x1427b0320 adds and removes them), keyed by
-// FE000000 | (form ID & 0FFFFFFh), and asks it, with the ID stored in the .uvd, whether to close that door's previs gate
-// (0x1427b0800). The stored ID has no medium index, so a medium door was never found there: previs kept treating it as
-// closed. FD: key it by its 4-digit ID. Anything else: ESLTerrainFix's stub (1.3 on), or the original "and edi, 0FFFFFFh".
+// Doors with previs. The game keeps a set of the doors that are closed (0x1427b0320 adds a closed door and removes an open
+// one), keyed by FE000000 | (form ID & 0FFFFFFh), and asks it, with the ID stored in the .uvd, whether a door is open
+// (0x1427b0800: it is if it isn't in the set). The stored ID has no medium index, so the closed doors of every medium
+// plugin but the first were never found: previs treated them as open and drew what is behind them. FD: key it by its
+// 4-digit ID. Anything else: ESLTerrainFix's stub (1.3 on), or the original "and edi, 0FFFFFFh".
 static void PatchPrevisDoors() {
     static const uint64_t kDoorKey = 0x1427b0337;
     uintptr_t eslEdi = 0;
     int st = MaskSiteState(kDoorKey, "81e7ffffff00", kEslMaskEdiStub, &eslEdi);
     if (!st) {
-        Log("ERROR: previs door site %llX matches neither 1.10.163 nor ESLTerrainFix; previs won't see medium doors open",
+        Log("ERROR: previs door site %llX matches neither 1.10.163 nor ESLTerrainFix; previs will treat closed medium doors as open",
             (unsigned long long)kDoorKey);
         return;
     }
@@ -1419,14 +1420,6 @@ static void PatchPrevisDoors() {
     if (!stub) { Log("ERROR: no room for the previs door fix; not installed"); return; }
     PatchRegion(kDoorKey, 6, {}, stub, {}, 0);
     Log("medium previs door fix installed%s", st == 2 ? " (chained to ESLTerrainFix for other plugins)" : "");
-}
-
-// TESObjectCELL::FindReferenceInFile (0x1403bd030), called by the dynamic persistence manager when a quest or location
-// needs a reference that isn't loaded. It compares the form ID's lower 24 bits with the ID as stored in the plugin, which
-// has no medium index in it: FD01F00D must be looked for as 00F00D.
-static bool __cdecl Hook_FindReferenceInFile(TESFile* file, uint32_t formID) {
-    if ((formID >> 24) == 0xFD) formID &= 0xFF00FFFF;
-    return ((bool(__cdecl*)(TESFile*, uint32_t))Addr(0x1403bd030))(file, formID);
 }
 
 // TESDataHandler::GetExtCellDataFromFileByEditorID (0x140112fb0): "coc" (and the start cell) to an exterior cell by
@@ -1467,11 +1460,9 @@ static void ApplyDeferred() {
     bool eslLoaded = GetModuleHandleA("ESLTerrainFix.dll") != nullptr;
     Log("ESLTerrainFix.dll %s", eslLoaded ? "is loaded: medium code chains to it where it patched" : "is not loaded");
 
-    // 0. Unloaded references and "coc", always
+    // 0. "coc", always
     {
-        static const uint64_t kFindRef[2] = {0x14018cc95, 0x14018ccd4};
         static const uint64_t kExtCell[2] = {0x140d3f65d, 0x140e9a9f3};
-        PatchCallPair("unloaded references of medium plugins", kFindRef, 0x1403bd030, (void*)&Hook_FindReferenceInFile);
         PatchCallPair("coc to exterior cells of medium plugins", kExtCell, 0x140112fb0, (void*)&Hook_GetExtCellByEditorID);
     }
 
