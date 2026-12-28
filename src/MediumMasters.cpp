@@ -91,7 +91,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 9";
+static const char kVersionText[] = "1.0.0 beta 10";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -246,6 +246,7 @@ static void __cdecl Hook_AdjustFormIDFileIndex(TESFile* file, uint32_t* formID) 
 // stream have them among the light files (after them, or between them in saves of beta 4 and older).
 static bool CollectionHasMedium(TESFileCollection* coll) {
     if (coll == LiveCollection()) return Table()->count != 0;
+    if (coll->filesSize > 0xFD) return false;   // 254 full plugins: FD is the last one's slot
     for (uint32_t i = 0; i < coll->smallSize; i++) {
         TESFile* f = coll->smallFiles[i];
         if (f && !(FileFlags(f) & kFlag_Light) && (FileFlags(f) & kFlag_Medium)) return true;
@@ -725,7 +726,8 @@ static void WriteSaveMediumList(const char* saveName) {
     std::string path = SavePath(saveName, ".fos.mm");
     MediumTable* t = Table();
     if (t->count == 0) {
-        DeleteFileA(path.c_str());
+        if (!DeleteFileA(path.c_str()) && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            Log("ERROR: the old %s could not be deleted: delete it before loading this save", path.c_str());
         return;
     }
     // Written under another name and then moved into place, so a crash or a full disk can't leave half a list
@@ -885,13 +887,19 @@ static bool FitsSave(const std::vector<std::string>& mediums, const std::vector<
     return found == mediums.size();
 }
 
-// The two lists differ: true if the .fos.mm one is the save's
+// Whether they are the last plugins of the save's list, where beta 5 and later put them (beta 4 and older saved light and
+// medium plugins mixed)
+static bool EndsSave(const std::vector<std::string>& mediums, const std::vector<std::string>& saveSmall) {
+    return mediums.size() <= saveSmall.size() &&
+           SameNames(std::vector<std::string>(saveSmall.end() - mediums.size(), saveSmall.end()), mediums);
+}
+
+// The two lists differ and both fit the save: true if the .fos.mm one is the save's
 static bool PreferFileList(const std::vector<std::string>& fromFile, const std::vector<std::string>& fromCoSave,
-                           const std::string& savePath) {
-    std::vector<std::string> saveSmall;
-    if (!ReadSaveSmallPlugins(savePath, &saveSmall) || !FitsSave(fromFile, saveSmall)) return false;
-    if (!FitsSave(fromCoSave, saveSmall)) return true;
-    // Both fit. If the .fos.mm list only continues the other one, it can't be wrong: the indexes they share mean the same
+                           const std::vector<std::string>& saveSmall) {
+    bool fileEnds = EndsSave(fromFile, saveSmall);
+    if (fileEnds != EndsSave(fromCoSave, saveSmall)) return fileEnds;
+    // If the .fos.mm list only continues the other one, it can't be wrong: the indexes they share mean the same
     // plugins. Otherwise there is no telling, and the co-save's list is used.
     return fromFile.size() > fromCoSave.size() &&
            SameNames(std::vector<std::string>(fromFile.begin(), fromFile.begin() + fromCoSave.size()), fromCoSave);
@@ -915,8 +923,19 @@ static void ReadSaveMediumList(const char* saveName) {
         haveFile = readOk && ParseSaveMediumList(text, &fromFile);
         if (!haveFile) Log("ERROR: save %s: %s is incomplete and is not used", saveName, path.c_str());
     }
+    // A list that can't be this save's was left by another save of that name
+    std::vector<std::string> saveSmall;
+    bool haveSmall = (haveCoSave || haveFile) && ReadSaveSmallPlugins(SavePath(saveName, ".fos"), &saveSmall);
+    if (haveSmall && haveCoSave && !FitsSave(fromCoSave, saveSmall)) {
+        Log("WARNING: save %s: the medium list in its F4SE co-save doesn't fit the save and is not used", saveName);
+        haveCoSave = false;
+    }
+    if (haveSmall && haveFile && !FitsSave(fromFile, saveSmall)) {
+        Log("WARNING: save %s: the medium list in %s doesn't fit the save and is not used", saveName, path.c_str());
+        haveFile = false;
+    }
     if (haveCoSave && haveFile && !SameNames(fromFile, fromCoSave)) {
-        haveCoSave = !PreferFileList(fromFile, fromCoSave, SavePath(saveName, ".fos"));
+        haveCoSave = !(haveSmall && PreferFileList(fromFile, fromCoSave, saveSmall));
         Log("WARNING: save %s: the medium lists in its .fos.mm and .f4se files differ; one was left by another save of that "
             "name. Using the one in the %s", saveName, haveCoSave ? "F4SE co-save" : ".fos.mm, which fits the save");
     }
@@ -1104,7 +1123,8 @@ static bool AllocCave() {
     GetSystemInfo(&si);
     uintptr_t gran = si.dwAllocationGranularity;
     uintptr_t start = g_base & ~(gran - 1);
-    for (uintptr_t a = start - gran; a > start - 0x70000000ULL; a -= gran) {
+    uintptr_t low = start > 0x70000000ULL ? start - 0x70000000ULL : gran;
+    for (uintptr_t a = start - gran; a > low && a < start; a -= gran) {
         void* p = VirtualAlloc((void*)a, kCaveSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (p) {
             s_cave = (uint8_t*)p;

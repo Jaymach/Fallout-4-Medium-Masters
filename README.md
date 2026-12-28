@@ -120,7 +120,9 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
   `<save>.fos.mm` text file. On load, a medium form ID maps to its plugin by name, so adding, removing or reordering
   medium plugins mid-playthrough is handled. A medium plugin that was removed drops its forms, as any removed plugin
   does. If one of the two is missing, the other is used. If they differ, one was left over from another save of that name:
-  the one that fits the plugin list inside the save is used, and the co-save's if that doesn't settle it. An incomplete list
+  the one that fits the plugin list inside the save is used, and the co-save's if that doesn't settle it. From beta 10 a
+  list that can't be that save's is never used, even when it is the only one, and a save with 254 full plugins keeps its
+  FD form IDs with the 254th plugin. An incomplete list
   is never used, except that a beta 1 list cut off between two lines can't be recognised. The log says which list was
   used, and when there is none while a medium plugin is loaded. Saves made with beta 1 or 2 have only the `.fos.mm`,
   which is still read.
@@ -231,10 +233,11 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.9.zip`: the plugin built from this source, ready to install with Vortex. Tested in
-  game with small test plugins: quests find unloaded references of the second medium plugin (interior and worldspace),
-  closed medium doors are filed under the ID previs looks up, and `coc` finds a medium plugin's worldspace. Not yet tested
-  in game with a full mod list or next to ESLTerrainFix.
+- `release/MediumMasters-1.0.0-beta.10.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
+  tested in game with small test plugins: quests find unloaded references of the second medium plugin (interior and
+  worldspace), closed medium doors are filed under the ID previs looks up, and `coc` finds a medium plugin's worldspace.
+  Beta 10 changes only how saves are read (see Saves above) and hasn't been tested in game. Neither has been tested with a
+  full mod list or next to ESLTerrainFix.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 

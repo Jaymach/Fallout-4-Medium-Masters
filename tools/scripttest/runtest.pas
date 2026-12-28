@@ -152,6 +152,21 @@ begin
   Check('injected at a wanted ID: the plugin''s record goes elsewhere', HasMessage('Success') and (weap.ID <> $01000801) and (weap.Overrides.Count = 0));
   Check('injected at FFFF: Next Object ID is 010000', p.NextID = $10000);
 
+  // A plugin with no records of its own (audit of the Skyrim port, BUG-04); another file between them in the load order
+  Base(1.0, ['Fallout4.esm']);
+  NewFile('Between.esp', ['Fallout4.esm'], 1.0);
+  d := NewFile('Injector.esp', ['Fallout4.esm', 'Between.esp', 'Test Mod.esp'], 1.0);
+  inj := NewRec(d, 'KYWD', $01054321, 'injHigh', []);
+  before := Snapshot(p);
+  RunScript(p);
+  Check('no own records, injected above FFFF: refused', HasMessage('Injector.esp injects') and HasMessage('nothing changed') and (Snapshot(p) = before));
+  Base(1.0, ['Fallout4.esm']);
+  NewFile('Between.esp', ['Fallout4.esm'], 1.0);
+  d := NewFile('Injector.esp', ['Fallout4.esm', 'Between.esp', 'Test Mod.esp'], 1.0);
+  NewRec(d, 'KYWD', $0100F000, 'injLow', []); NewRec(d, 'KYWD', $02054321, 'injOther', []);
+  RunScript(p);
+  Check('no own records: injected 00F000 counts for Next Object ID, one in another master does not matter', HasMessage('Success') and (p.NextID = $F001));
+
   // ---- 4. Limits
   Base(0.95, ['Fallout4.esm']);
   for i := 0 to 63487 do NewRec(p, 'KYWD', $01000000 or Cardinal($800 + i), 'k' + IntToStr(i), []);

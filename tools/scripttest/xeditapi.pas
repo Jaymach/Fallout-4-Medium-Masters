@@ -60,6 +60,7 @@ function EditorID(e: IInterface): string;
 procedure AddMessage(s: string);
 function GetIsESL(e: IInterface): boolean;
 function MasterCount(e: IInterface): integer;
+function MasterByIndex(e: IInterface; i: integer): IInterface;
 function Equals(a, b: IInterface): boolean;
 function ElementByPath(e: IInterface; s: string): IInterface;
 function GetEditValue(e: IInterface): string;
@@ -260,6 +261,13 @@ function EditorID(e: IInterface): string; begin Result := e.EDID; end;
 procedure AddMessage(s: string); begin Messages.Add(s); end;
 function GetIsESL(e: IInterface): boolean; begin Result := e.ESL; end;
 function MasterCount(e: IInterface): integer; begin Result := e.Masters.Count; end;
+function MasterByIndex(e: IInterface; i: integer): IInterface;
+var j: Integer;
+begin
+  Result := nil;
+  if i >= e.Masters.Count then Exit;
+  for j := 0 to Files.Count - 1 do if TElem(Files[j]).FileName = e.Masters[i] then Exit(TElem(Files[j]));
+end;
 function Equals(a, b: IInterface): boolean; begin Result := a = b; end;
 function ElementByPath(e: IInterface; s: string): IInterface;
 begin

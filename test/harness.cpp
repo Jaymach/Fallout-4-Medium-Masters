@@ -425,6 +425,15 @@ int main(int argc, char** argv) {
     Check("save: full 05001234, medium now -> FD011234", convert(&older, 0x05001234), 0xFD011234);
     Check("save: full 05012345, medium now, ID above FFFF -> 0", convert(&older, 0x05012345), 0);
     Check("save: light FE001ABC, still light -> FE000ABC", convert(&older, 0xFE001ABC), 0xFE000ABC);
+    // Audit of the Skyrim port, BUG-01: a save with 254 full plugins, where FD is an ordinary full slot, and a light one
+    // that is medium now
+    static void* fulls[254];
+    fulls[0xFD] = full;
+    Coll big = {};
+    big.files = fulls; big.fsize = 254; big.small = olderSmall; big.ssize = 3;
+    Check("save of 254 full plugins: FD001234 is the 254th's -> 03001234", convert(&big, 0xFD001234), 0x03001234);
+    Check("save of 254 full plugins: FD011234 -> 03011234", convert(&big, 0xFD011234), 0x03011234);
+    Check("save of 254 full plugins: light FE002ABC, medium now -> FD000ABC", convert(&big, 0xFE002ABC), 0xFD000ABC);
     const char* changed[] = {"MediumOne.esp", "FullPlugin.esp", "LightPlugin.esp"};
     setSaveNames(changed, 3);
     Check("save (list) FD01F00D, full now -> 0300F00D", convert(&older, 0xFD01F00D), 0x0300F00D);
@@ -1340,11 +1349,33 @@ int main(int argc, char** argv) {
         Check("both lists: a .fos.mm that also names a plugin that was light in the save loses", readList("Test"), 1);
         putCo(oneTwo); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
         putFos({"LightPlugin.esp"});
-        Check("both lists: neither fits the save -> co-save", readList("Test"), 2);
+        Check("both lists: neither fits the save -> no list", readList("Test"), (uint64_t)-1);
         putFos({"MediumTwo.esm"}, 67);
         Check("both lists: save of an older format -> co-save", readList("Test"), 2);
         putFos({"MediumTwo.esm"}, 68, 3);
         Check("both lists: save cut short -> co-save", readList("Test"), 2);
+        // Audit of the Skyrim port, BUG-02: M0 (here MediumOne.esp) went from medium to light, so it is before another light
+        // plugin in the save; the old co-save's list has both names in order, but the save's mediums are at the end
+        putCo(oneTwo); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        putFos({"MediumOne.esp", "LightPlugin.esp", "MediumTwo.esm"});
+        Check("both lists: an old co-save with a plugin that is light now loses", readList("Test") == 1 && convert(&save, 0xFD00F00D) == 0xFD00F00D, 1);
+        put(oneTwo); putCo("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        Check("both lists: the same the other way round", readList("Test") == 1 && convert(&save, 0xFD00F00D) == 0xFD00F00D, 1);
+        // A save of beta 4 or older has medium and light plugins mixed: a list that isn't at the end still counts
+        putCo(oneTwo); put(twoOne);
+        putFos({"MediumOne.esp", "MediumTwo.esm", "LightPlugin.esp"});
+        Check("both lists: save of beta 4 or older, light plugin last", readList("Test") == 2 && convert(&save, 0xFD01F00D) == 0xFD00F00D, 1);
+        // BUG-03: only one list, left by another save
+        coSave(other); put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
+        putFos({"LightPlugin.esp"});
+        Check("one list: a .fos.mm that doesn't fit the save is not used", readList("Test"), (uint64_t)-1);
+        putFos({"LightPlugin.esp", "MediumTwo.esm"});
+        Check("one list: a .fos.mm that fits is used", readList("Test"), 1);
+        putFos({"MediumTwo.esm", "LightPlugin.esp"});
+        Check("one list: so is one of a save of beta 4 or older", readList("Test"), 1);
+        DeleteFileA(file.c_str());
+        putCo(oneTwo); putFos({"LightPlugin.esp"});
+        Check("one list: a co-save list that doesn't fit is not used", readList("Test"), (uint64_t)-1);
         DeleteFileA(fos.c_str());
         put("MediumMasters 2 1\nMediumTwo.esm\nend\n");
         coSave(other);

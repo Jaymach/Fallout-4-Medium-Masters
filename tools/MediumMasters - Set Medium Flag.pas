@@ -193,12 +193,10 @@ function CheckOtherPlugins: Integer;
 var
 	i, j: Integer;
 	f, r: IInterface;
-	id, top: Cardinal;
+	id: Cardinal;
 begin
 	Result := 0;
 	BuildRef(Plugin);
-	if All.Count = 0 then Exit;
-	top := GetLoadOrderFormID(ObjectToElement(All.Objects[0])) and $FF000000;
 	for i := 0 to FileCount - 1 do begin
 		f := FileByIndex(i);
 		if Equals(f, Plugin) then Continue;
@@ -207,8 +205,10 @@ begin
 		for j := 0 to RecordCount(f) - 1 do begin
 			r := RecordByIndex(f, j);
 			if not IsInjected(r) then Continue;
-			id := GetLoadOrderFormID(r);
-			if (id and $FF000000) <> top then Continue;       // injected into another master
+			// the top byte of an ID as the file has it is the number of the master it belongs to. (Not compared with one of
+			// Plugin's own records: it may have none)
+			id := FixedFormID(r);
+			if not Equals(MasterByIndex(f, id shr 24), Plugin) then Continue;       // injected into another master
 			id := id and $FFFFFF;
 			if (id >= 1) and (id <= $FFFF) then Reserve(id)
 			else begin
