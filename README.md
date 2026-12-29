@@ -10,7 +10,7 @@ Starfield-style **medium master** plugins for old-gen Fallout 4 with F4SE 0.6.23
 | Form IDs | `xxyyyyyy` | **`FDxxyyyy`** | `FExxxyyy` |
 | Header flag | none | **TES4 flag 0x400** (Starfield's medium flag) | 0x200 |
 
-Medium plugins never use one of the 254 full slots, but they can hold 16 times as many new records as a light plugin.
+Medium plugins don't use up the full slots 00-FC, but they can hold 16 times as many new records as a light plugin.
 That covers most mods too big to ESLify (quest mods, companions and large interiors).
 
 ## Install
@@ -44,7 +44,8 @@ and apply the script. It:
 7. logs every renumbered record to `Edit Scripts\MediumMasters.log` (replaced on each run)
 
 Save the plugin and the plugins whose references changed. Check the log for NPCs (FaceGen files are named by FormID),
-cells (precombined meshes are named by cell FormID), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
+cells (precombined meshes and previs files are named by the cell's FormID, and the `.cdx` file has it inside: build them again
+for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
 anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
 The script can be run again on a plugin it has already converted, for example after the Creation Kit dropped the flag.
@@ -137,7 +138,8 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
 - Object and tree LOD stores 24-bit form IDs without the plugin's index, and the game tries them against full plugins only
   (`BGSDistantObjectBlock::Prepare`, `BGSDistantTreeBlock::UpdateTreeVisibility`). LOD of a medium plugin's own references
   may therefore stay visible when the reference is disabled, as with light plugins.
-- At most 253 full plugins (00-FC). A 254th full plugin would clash with slot FD; the log reports it.
+- At most 253 full plugins (00-FC) together with medium ones. A 254th would share slot FD with them; a message box and the
+  log say so.
 - **Forms in medium plugins in DLL config files.** Checked by running the lookup code of these versions outside the game,
   not in game. Write only the last four digits of the ID (`F00D`, not `FD01F00D`).
   - Base Object Swapper 1.1.0: works.
@@ -201,8 +203,8 @@ found and chained to.
 For precombines and previs in a medium plugin, generate them in the Creation Kit while it is an ordinary plugin, with
 its object IDs already in 0001-FFFF (run the FO4Edit script first). Ship the generated files unchanged.
 
-**What previs does for a medium plugin:** its precombined meshes are culled by its previs; its loose references are
-always drawn.
+**What previs does for a medium plugin:** its precombined meshes are culled by its previs. Its loose references are not in
+the previs lookup; they are dynamic objects, as loose references of other mods are.
 
 The game keeps one table that matches previs IDs to loaded 3D. It files its own precombined meshes there under
 `FD000000 | (cellX & 31) << 19 | (cellY & 31) << 14 | index`, with x = y = 0 for interior cells, and its previs
@@ -218,8 +220,14 @@ visibility callback that turns grass on is keyed the same way. `TESObjectLAND::A
 as a dynamic object, with its callback keyed by its node. That is what the game does itself for LAND created at run time.
 It is always drawn when in view, not culled by previs.
 
-The log line "previs map: N medium registrations kept out so far this session, M medium terrain cells drawn as dynamic"
-(after each load) shows both working. In game, check that a medium plugin's objects in a vanilla exterior cell with
+**References in a medium cell's own previs** (the cell's `XPRI` list: statics too large or awkward to precombine, and
+doors): the game doesn't put these on the list of dynamic objects, because it expects to find them in the table by the ID in
+the `.uvd`. It tries that ID with slots 01-FE but leaves out FD, so it never found a medium plugin's, and nothing drew them:
+up to beta 10 such objects were missing while previs was active. `TESObjectREFR::RegisterWithPrecomputedVisibility` now
+registers them as dynamic objects (call at 0x140401687), and still files closed doors for previs. This is always on.
+
+The log line "previs map: N medium registrations kept out so far this session; M medium terrain cells and R medium previs
+references drawn as dynamic" (after each load) shows these working. In game, check that a medium plugin's objects in a vanilla exterior cell with
 previs stay visible, that nearby vanilla buildings don't flicker, and that a medium worldspace with previs has terrain
 and grass.
 
@@ -233,11 +241,12 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.10.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
+- `release/MediumMasters-1.0.0-beta.11.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
   tested in game with small test plugins: quests find unloaded references of the second medium plugin (interior and
   worldspace), closed medium doors are filed under the ID previs looks up, and `coc` finds a medium plugin's worldspace.
-  Beta 10 changes only how saves are read (see Saves above) and hasn't been tested in game. Neither has been tested with a
-  full mod list or next to ESLTerrainFix.
+  Beta 10 changed how saves are read (see Saves above). Beta 11 draws the references in a medium cell's own previs, and
+  warns on screen about 254 full plugins. Those two haven't been tested in game, and none has been tested with a full mod
+  list or next to ESLTerrainFix.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 

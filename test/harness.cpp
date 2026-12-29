@@ -23,6 +23,16 @@ static void FakeRegisterDynamic(void* data, void* obj) { g_vis.dynData = data; g
 static void FakeCallbackForID(uint32_t id, void* const* cb) { g_vis.cbId = id; g_vis.cbCell = cb[1]; }
 static void FakeCallbackForObj(void* obj, void* const* cb) { g_vis.cbObj = obj; g_vis.cbCell = cb[1]; }
 
+// Stand-ins for the calls of TESObjectREFR::RegisterWithPrecomputedVisibility (test 16b)
+static struct { bool isStatic, door; uint32_t doorId; int doorCalls; void* node; void* player; } g_reg;
+static bool FakeUsesStatic(void*, void*) { return g_reg.isStatic; }
+static bool FakeCellLoaded(void*, void*, bool) { return true; }
+static void* FakeExtraByType(void*, uint8_t type) { return type == 0x6d && g_reg.door ? (void*)1 : nullptr; }
+static void FakeSetDoorOpen(uint32_t id, bool open) { g_reg.doorId = id; g_reg.doorCalls += open ? 100 : 1; }
+static bool FakeIsMarker(void*) { return false; }
+static void* FakeRef3D(void*) { return g_reg.node; }
+static void* FakePlayer3D(void*, bool) { return g_reg.player; }
+
 static const uintptr_t kBase = 0x140000000ULL;
 static uintptr_t g_base = kBase;                                                  // where the image is mapped (argv[5])
 static inline uintptr_t A(uint64_t va) { return g_base + (uintptr_t)(va - kBase); }
@@ -1225,6 +1235,57 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 16b. A cell's own previs references (its XPRI list) in a medium plugin: the previs map never has them, so the game's
+    // TESObjectREFR::RegisterWithPrecomputedVisibility (0x140401640) must register them as dynamic objects, or they are
+    // not drawn. Runs the whole function with stand-ins for what it calls
+    {
+        static const uint64_t fns[7] = {0x140401550, 0x1400f73a0, 0x1400436a0, 0x1427b0320, 0x14040ee40, 0x1427af460, 0x142809160};
+        void* fakes[7] = {(void*)&FakeUsesStatic, (void*)&FakeCellLoaded, (void*)&FakeExtraByType, (void*)&FakeSetDoorOpen,
+                          (void*)&FakeIsMarker, (void*)&FakeRegisterDynamic, (void*)&FakeUpdateMap};
+        uint8_t keep[7][14];
+        for (int i = 0; i < 7; i++) { memcpy(keep[i], (void*)A(fns[i]), 14); AbsJmpAt((uint8_t*)A(fns[i]), fakes[i]); }
+        static void* refVtable[0x100];
+        static void* playerVtable[0x100];
+        refVtable[0x460 / 8] = (void*)&FakeRef3D;
+        playerVtable[0x458 / 8] = (void*)&FakePlayer3D;
+        static void* player[4];
+        player[0] = playerVtable;
+        static uint8_t refObj[0x200], base[0x40], node3D[0x200], visData[64];
+        *(void**)refObj = refVtable;
+        *(void**)(refObj + 0xb8) = (void*)1;
+        *(void**)(refObj + 0xe0) = base;
+        *(void**)(refObj + 0x100) = (void*)1;
+        base[0x1a] = 0x24;                                   // a static
+        g_reg.node = node3D;
+        void* keepPlayer = *(void**)A(0x145aa4388);
+        void* keepData = *(void**)A(0x1458d0aa8);
+        *(void**)A(0x145aa4388) = player;
+        *(void**)A(0x1458d0aa8) = visData;
+        auto run = [&](uint32_t id, bool isStatic, bool door) {
+            memset(&g_vis, 0, sizeof(g_vis));
+            g_reg.isStatic = isStatic; g_reg.door = door; g_reg.doorId = 0; g_reg.doorCalls = 0;
+            *(uint32_t*)(refObj + 0x14) = id;
+            ((void (*)(void*))A(0x140401640))(refObj);
+        };
+        run(0xFD01F00D, true, false);
+        Check("previs refs: a medium static is registered as dynamic", g_vis.dynObj == node3D && g_vis.dynData == visData, 1);
+        Check("previs refs: ... and no door is recorded for it", g_reg.doorCalls, 0);
+        run(0xFD01D00D, true, true);
+        Check("previs refs: a medium door is registered as dynamic", g_vis.dynObj == node3D, 1);
+        Check("previs refs: ... and still recorded as closed, once", g_reg.doorId == 0xFD01D00D && g_reg.doorCalls == 1, 1);
+        run(0xFD01F00D, false, true);
+        Check("previs refs: a loose medium reference: as before", g_vis.dynObj == node3D && g_reg.doorCalls == 0, 1);
+        for (uint32_t id : {0x0001F4DAu, 0x2A000801u, 0xFE012ABCu, 0xFF000ABCu}) {
+            run(id, true, true);
+            Check("previs refs: other static references are left to the map, as before", !g_vis.dynObj && g_reg.doorId == id && g_reg.doorCalls == 1, 1);
+            run(id, false, false);
+            Check("previs refs: other loose references: dynamic, as before", g_vis.dynObj == node3D && g_vis.mapId == id && g_reg.doorCalls == 0, 1);
+        }
+        *(void**)A(0x145aa4388) = keepPlayer;
+        *(void**)A(0x1458d0aa8) = keepData;
+        for (int i = 0; i < 7; i++) memcpy((void*)A(fns[i]), keep[i], 14);
+    }
+
     // 18. Save companion file (<save>.fos.mm); the live medium list is [MediumTwo.esm]
     {
         typedef void (*Str_t)(const char*);
@@ -1483,6 +1544,22 @@ int main(int argc, char** argv) {
         Check("integrity: another one is found", broken(0x1401158e3), 1);
         Check("integrity: only one message box in a session", warnings(), 1);
         Check("integrity: intact again", checkIntact(), 0);
+    }
+
+    // 19. 254 full plugins and medium ones: slot FD is taken twice. Said on screen, once, and only when there are mediums
+    {
+        TestCheck_t warnings = (TestCheck_t)GetProcAddress(dll, "MM_TestWarnings");
+        void (*full254)() = (void (*)())GetProcAddress(dll, "MM_TestCheckFullSlots");
+        static void* many[254];
+        for (void*& f : many) f = full;
+        int before = warnings();
+        live->files = many; live->fsize = 253;
+        full254();
+        Check("full slots: 253 full plugins and a medium one: no message", warnings() - before, 0);
+        live->fsize = 254;
+        full254();
+        Check("full slots: 254 full plugins and a medium one: message box", warnings() - before, 1);
+        live->files = files; live->fsize = 4;
     }
 
     printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);

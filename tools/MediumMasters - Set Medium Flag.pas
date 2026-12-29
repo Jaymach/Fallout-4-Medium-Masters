@@ -43,8 +43,8 @@
   loads a medium-flagged plugin as a full one when that value is above 010000, so a plugin flagged by accident can't
   lose records), and the medium flag is set.
 
-  Check the log for: NPC_ (FaceGen files are named by FormID), CELL (precombined meshes are named by cell FormID),
-  SCOL (Meshes\SCOL\<plugin>\CM<FormID>.NIF; static collections already in range keep their IDs), and
+  Check the log for: NPC_ (FaceGen files are named by FormID), CELL (precombined meshes and previs files are named by the
+  cell's FormID, and the .cdx file has it inside: build them again for these cells), SCOL (Meshes\SCOL\<plugin>\CM<FormID>.NIF; static collections already in range keep their IDs), and
   anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
   FO4Edit does not show the medium flag: it names only the ESM, Optimized, Localized, ESL and Update header flags and
@@ -62,9 +62,9 @@ var
 	Plugin: IInterface;
 	PluginName: string;
 	All, Reserved, KeepList, MoveList, Map: TStringList;
-	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL: Integer;
+	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL, nCELL, nNPC: Integer;
 	MinID, MaxUsed: Cardinal;
-	HasCELL, IsBroken, SkipPlugins: Boolean;
+	IsBroken, SkipPlugins: Boolean;
 
 function Rank(sig: string): Integer;
 begin
@@ -246,10 +246,10 @@ begin
 	KeepList := TStringList.Create;
 	MoveList := TStringList.Create;
 	Map := TStringList.Create;
-	HasCELL := False; IsBroken := False; SkipPlugins := False;
+	IsBroken := False; SkipPlugins := False;
 	MinID := 1;
 	MaxUsed := 0;
-	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0;
+	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0; nCELL := 0; nNPC := 0;
 	Result := 0;
 end;
 
@@ -287,7 +287,6 @@ begin
 		Exit;
 	end;
 	if not IsOwnRecord(e) then Exit;                      // overrides and injected records keep their FormIDs
-	if Signature(e) = 'CELL' then HasCELL := True;
 	All.AddObject(IntToStr(Rank(Signature(e))) + IntToHex(FormID(e) and $FFFFFF, 6), TObject(e));
 end;
 
@@ -335,6 +334,8 @@ begin
 		Result := False;
 	end;
 	if Signature(e) = 'SCOL' then Inc(nSCOL);
+	if Signature(e) = 'CELL' then Inc(nCELL);
+	if Signature(e) = 'NPC_' then Inc(nNPC);
 	Map.Add(IntToHex(OldID and $FFFFFF, 6) + ' -> ' + IntToHex(id, 6) + '  ' + how + '  ' + Signature(e) + '  ' + EditorID(e));
 	if not Result then begin
 		AddMessage('Error: ' + Signature(e) + ' ' + IntToHex(OldID, 8) + ' only partially converted to ' + IntToHex(NewID, 8));
@@ -454,9 +455,13 @@ begin
 	if nSCOL > 0 then
 		AddMessage('Warning: ' + IntToStr(nSCOL) + ' static collections (SCOL) got a new FormID. Their meshes are named by it' +
 			' (Meshes\SCOL\' + PluginName + '\CM<FormID>.NIF): rename them as listed in the log.');
-	if HasCELL then
-		AddMessage('Warning: Plugin has new CELL(s). New cells in ESLs break when other mods override them (game bug);' +
-			' medium masters sit in the same light-plugin list, so test those cells in game.');
+	if nCELL > 0 then
+		AddMessage('Warning: ' + IntToStr(nCELL) + ' cells (CELL) got a new FormID. If the plugin comes with precombines or previs,' +
+			' the game no longer finds them for these cells: build them again (the files are named by the cell''s FormID, and' +
+			' the .cdx file has it inside). The log lists the cells.');
+	if nNPC > 0 then
+		AddMessage('Warning: ' + IntToStr(nNPC) + ' NPCs (NPC_) got a new FormID. Their FaceGen files, if they have any, are named by it' +
+			' (FaceGenData\...\' + PluginName + '\00<FormID>): rename them as listed in the log, or export them again in the Creation Kit.');
 
 	if IsBroken then
 		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')

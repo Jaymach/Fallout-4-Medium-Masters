@@ -34,7 +34,7 @@
 //   - the previs object map (UpdateIDto3DMap) never gets medium form IDs: the engine keys precombined meshes there as
 //     FD000000 | grid | index, so medium IDs would collide with them
 //   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
-//     worldspace with previs would never draw it
+//     worldspace with previs would never draw it. The same goes for the references in a medium cell's own previs
 // Everything that isn't a medium (FD) form ID goes to the original code, or to ESLTerrainFix's code where it patched
 // first. These sites are patched when F4SE reports all plugins loaded, so the DLL load order doesn't matter.
 // Settings: MediumMasters.ini next to the DLL, [Fixes] bTerrain=1, bPrecombinesPrevis=1 (0 turns a group off).
@@ -91,7 +91,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 10";
+static const char kVersionText[] = "1.0.0 beta 11";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -180,7 +180,7 @@ static SRWLOCK s_liveLock = SRWLOCK_INIT;
 alignas(16) static uint8_t s_removedFile[0x400];
 static const char kRemovedName[] = "<removed>.esp";
 static bool s_eslPrecombineChained = false;          // ESLTerrainFix had patched the precombine mesh-name mask
-static bool s_warnedFullSlots = false;
+static bool s_warnedFullSlots = false;               // 254 full plugins and medium ones (see CheckFullSlots)
 static bool s_warnedMediumLimit = false;
 
 // Names of the medium files of the save being loaded, in that save's medium index order (from <save>.f4se or <save>.fos.mm)
@@ -397,16 +397,7 @@ static bool __cdecl Hook_IsListed(TESFileCollection* coll, TESFile* file) {
 }
 
 // Replaces the GetSmallFile call where a file is put in the full or light array
-static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
-    if (FileFlags(file) & kFlag_Light) return true;
-    TESFileCollection* coll = LiveCollection();
-    if (coll && coll->filesSize >= 0xFD && !s_warnedFullSlots) {
-        Log("ERROR: %s gets full slot %02X or later; with medium masters only 253 full plugins (00-FC) fit, so slot FD "
-            "form IDs clash with medium ones", FileName(file), coll->filesSize);
-        s_warnedFullSlots = true;
-    }
-    return false;
-}
+static bool __cdecl Hook_IsSmallForCollection(TESFile* file) { return (FileFlags(file) & kFlag_Light) != 0; }
 
 // TESDataHandler::HotLoadPlugin has its own copy of that code: 0 full, 1 light, 2 listed as medium
 static uint32_t __cdecl Hook_HotLoadKind(TESFile* file) {
@@ -509,6 +500,7 @@ static uint32_t __cdecl Hook_PrecombineLocalID(uint32_t formID, TESFile* file) {
 }
 
 static int CheckPatchesIntact(const char* when);
+static void CheckFullSlots();
 static void ApplyDeferred();
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -671,6 +663,25 @@ static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
     }
     void* landNode = cb->cell ? ((GetChildNode_t)Addr(0x140109d10))(cb->cell, 2) : nullptr;
     if (landNode) ((AddCallbackForObj_t)Addr(0x142809720))(landNode, cb);
+}
+
+// A cell's own previs references (its XPRI list: loose statics and doors that previs hides and shows one by one).
+// TESObjectREFR::RegisterWithPrecomputedVisibility (0x140401640) doesn't put them on the list of dynamic objects, because
+// the previs object map has them; but previs looks its references up in slots 01-FE without FD, so it never finds a medium
+// one, and nothing would draw it. For a medium reference the function is told that it is a loose one, after its door state
+// is recorded as for the others. The matching Unregister function takes back both kinds, so it needs no change.
+typedef bool (*UsesStaticVisibility_t)(void* ref, bool* occludes);         // 0x140401550
+typedef void* (*GetExtraByType_t)(void* extraList, uint8_t type);          // ExtraDataList::GetByType 0x1400436a0
+typedef void (*SetDoorIDOpen_t)(uint32_t id, bool open);                   // 0x1427b0320
+static volatile LONG s_refDynamic = 0;          // times a medium previs reference was registered as a dynamic object
+
+static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
+    bool isStatic = ((UsesStaticVisibility_t)Addr(0x140401550))(ref, occludes);
+    uint32_t id = *(uint32_t*)((char*)ref + 0x14);
+    if (!isStatic || (id >> 24) != 0xFD) return isStatic;
+    if (((GetExtraByType_t)Addr(0x1400436a0))(*(void**)((char*)ref + 0x100), 0x6D)) ((SetDoorIDOpen_t)Addr(0x1427b0320))(id, false);
+    InterlockedIncrement(&s_refDynamic);
+    return false;
 }
 
 typedef bool (*ResolveHandle_t)(uint64_t handle, uint64_t* handleOut);
@@ -969,8 +980,8 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
         break;
     case F4SEMessagingInterface::kMessage_PostLoadGame:
         if (s_visSkipped)
-            Log("previs map: %ld medium registrations kept out so far this session, %ld medium terrain cells drawn as dynamic",
-                *s_visSkipped, s_landDynamic);
+            Log("previs map: %ld medium registrations kept out so far this session; %ld medium terrain cells and %ld medium previs "
+                "references drawn as dynamic", *s_visSkipped, s_landDynamic, s_refDynamic);
         if (s_f4seMediumResolved || s_f4seMediumDropped)
             Log("F4SE co-save: %ld medium form IDs resolved, %ld dropped (plugin no longer loaded, or no room for the ID in its new type)",
                 s_f4seMediumResolved, s_f4seMediumDropped);
@@ -989,6 +1000,7 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
     case F4SEMessagingInterface::kMessage_GameDataReady:
         if (msg->data) Log("data loaded: %u medium plugins", Table()->count);
         CheckPatchesIntact("data loaded");
+        CheckFullSlots();
         break;
     case F4SEMessagingInterface::kMessage_PostLoad:
         ApplyDeferred();
@@ -1261,6 +1273,19 @@ static int CheckPatchesIntact(const char* when) {
                       "Documents\\My Games\\Fallout4\\F4SE\\MediumMasters.log");
     }
     return changed;
+}
+
+// With 254 full plugins the last one is in slot FD, and its form IDs are the medium plugins' too
+static void CheckFullSlots() {
+    TESFileCollection* coll = LiveCollection();
+    if (s_warnedFullSlots || !coll || coll->filesSize <= 0xFD || Table()->count == 0) return;
+    s_warnedFullSlots = true;
+    TESFile* last = coll->files[0xFD];
+    Log("ERROR: %u full plugins and %u medium ones: %s has slot FD, which the medium plugins use, so their form IDs clash. "
+        "With medium plugins only 253 full ones (00-FC) fit", coll->filesSize, Table()->count, last ? FileName(last) : "?");
+    s_showWarning("There are 254 full plugins, and medium plugins need the last full slot (FD) for themselves.\n\n"
+                  "Records of the last full plugin and of the medium plugins can replace each other. Do not play or save like "
+                  "this: remove one full plugin, or make one light or medium.");
 }
 
 // sub rsp,28h; <before>; call [rip+X]; <after>; add rsp,28h; <tail>; ret; X: dq target
@@ -1549,8 +1574,8 @@ static void ApplyDeferred() {
     // meshes there as FD000000 | (cellX & 31) << 19 | (cellY & 31) << 14 | index (interiors: x = y = 0), so a medium
     // reference or LAND registered under its FDmmyyyy form ID can overwrite or remove a precombine's entry. The 10 call
     // sites that pass a real form ID skip FD IDs; the 4 precombine sites are untouched. The previs culling loops never
-    // build FDmmyyyy anyway, so medium plugins' own loose references were never culled by previs: nothing is lost.
-    // Medium LAND still has to be drawn there, so Attach3D gets its own hooks (see Hook_LandUpdateMap).
+    // build FDmmyyyy anyway, so an entry of that kind would never be found: what would need one is registered as a dynamic
+    // object instead (LAND: Hook_LandUpdateMap; references in a medium cell's own previs: Hook_RegisterStaticRef).
     {
         static const uint64_t kVisSites[10] = {
             0x14039cf37, 0x14039cf69,   // TESObjectLAND::SetFormID
@@ -1614,6 +1639,15 @@ static void ApplyDeferred() {
                     land ? "; medium terrain is drawn as a dynamic object" : "");
             }
         }
+    }
+
+    // 1c. A medium cell's own previs references (see Hook_RegisterStaticRef)
+    if (Rel32Target(Addr(0x140401687), 0xE8) == Addr(0x140401550) && BytesAt(Addr(0x14040168c), "84c07426")) {
+        Write5(0x140401687, 0xE8, AbsJumpStub((void*)&Hook_RegisterStaticRef));
+        Log("previs reference fix installed: a medium cell's own previs references are drawn as dynamic objects");
+    } else {
+        Log("ERROR: call at 140401687 does not match 1.10.163 (another plugin patched it?): references in the previs of medium "
+            "plugins may not be drawn");
     }
 
     // 2. Terrain
@@ -1883,6 +1917,8 @@ __declspec(dllexport) int MM_TestReadSaveSmall(const char* path) {
     std::vector<std::string> names;
     return ReadSaveSmallPlugins(path, &names) ? (int)names.size() : -1;
 }
+__declspec(dllexport) long MM_TestRefDynamic() { return s_refDynamic; }
+__declspec(dllexport) void MM_TestCheckFullSlots() { s_warnedFullSlots = false; CheckFullSlots(); }
 __declspec(dllexport) long MM_TestLandDynamic() { return s_landDynamic; }
 __declspec(dllexport) void MM_TestSetSaveNames(const char* const* names, uint32_t count) {
     s_saveMediumNames.assign(names, names + count);
