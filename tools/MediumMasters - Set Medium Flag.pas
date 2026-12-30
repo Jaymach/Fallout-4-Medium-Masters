@@ -61,8 +61,8 @@ const
 var
 	Plugin: IInterface;
 	PluginName: string;
-	All, Reserved, KeepList, MoveList, Map: TStringList;
-	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL, nCELL, nNPC: Integer;
+	All, Reserved, KeepList, MoveList, Map, Changed: TStringList;
+	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL, nCELL, nNPC, nPreCut, nPreCutLost: Integer;
 	MinID, MaxUsed: Cardinal;
 	IsBroken, SkipPlugins: Boolean;
 
@@ -246,10 +246,11 @@ begin
 	KeepList := TStringList.Create;
 	MoveList := TStringList.Create;
 	Map := TStringList.Create;
+	Changed := TStringList.Create;
 	IsBroken := False; SkipPlugins := False;
 	MinID := 1;
 	MaxUsed := 0;
-	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0; nCELL := 0; nNPC := 0;
+	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0; nCELL := 0; nNPC := 0; nPreCut := 0; nPreCutLost := 0;
 	Result := 0;
 end;
 
@@ -336,10 +337,88 @@ begin
 	if Signature(e) = 'SCOL' then Inc(nSCOL);
 	if Signature(e) = 'CELL' then Inc(nCELL);
 	if Signature(e) = 'NPC_' then Inc(nNPC);
+	Changed.Add(IntToHex(OldID and $FFFFFF, 6) + '=' + IntToHex(id, 6));
 	Map.Add(IntToHex(OldID and $FFFFFF, 6) + ' -> ' + IntToHex(id, 6) + '  ' + how + '  ' + Signature(e) + '  ' + EditorID(e));
 	if not Result then begin
 		AddMessage('Error: ' + Signature(e) + ' ' + IntToHex(OldID, 8) + ' only partially converted to ' + IntToHex(NewID, 8));
 		IsBroken := True; Inc(nErr);
+	end;
+end;
+
+// The top byte that Plugin's own records have in the file f, -1 if f doesn't have it as a master
+function PluginByteIn(f: IInterface): Integer;
+var
+	i: Integer;
+begin
+	Result := -1;
+	if SameText(GetFileName(f), PluginName) then begin
+		Result := MasterCount(f);
+		Exit;
+	end;
+	for i := 0 to MasterCount(f) - 1 do
+		if SameText(GetFileName(MasterByIndex(f, i)), PluginName) then begin
+			Result := i;
+			Exit;
+		end;
+end;
+
+// A navmesh's MNAM lists the placed objects that cut it: FormID (4 bytes), a count (2), then 2 bytes for each triangle.
+// With xEdit's option Simple Records on (the default) it is plain bytes, so xEdit doesn't know these references, and
+// CompareExchangeFormID leaves them alone. They are changed in the bytes here. (With the option off MNAM has elements,
+// and they have been updated with all other references.)
+procedure FixPreCutMap(e: IInterface; own: Integer);
+var
+	el: IInterface;
+	s, bytes, id, new4: string;
+	p, n, count: Integer;
+	dirty: Boolean;
+begin
+	el := ElementBySignature(e, 'MNAM');
+	if not Assigned(el) then Exit;
+	if ElementCount(el) > 0 then Exit;
+	s := Trim(GetEditValue(el));                          // 'CC 00 00 06 02 00 ...'
+	n := (Length(s) + 1) div 3;
+	p := 0; dirty := False; bytes := s;
+	while p + 6 <= n do begin
+		if StrToInt('$' + Copy(s, p * 3 + 10, 2)) = own then begin
+			id := Copy(s, p * 3 + 7, 2) + Copy(s, p * 3 + 4, 2) + Copy(s, p * 3 + 1, 2);
+			new4 := Changed.Values[id];
+			if new4 <> '' then begin
+				bytes := Copy(bytes, 1, p * 3) + Copy(new4, 5, 2) + ' ' + Copy(new4, 3, 2) + ' ' + Copy(new4, 1, 2) +
+					Copy(bytes, p * 3 + 9, Length(bytes));
+				dirty := True;
+				Inc(nPreCut);
+			end else if StrToInt('$' + id) > $FFFF then
+				Inc(nPreCutLost);
+		end;
+		count := StrToInt('$' + Copy(s, p * 3 + 16, 2) + Copy(s, p * 3 + 13, 2));
+		p := p + 6 + 2 * count;
+	end;
+	if p <> n then begin
+		AddMessage('Error: could not read the list of objects that cut ' + Name(e) + ' (MNAM)');
+		IsBroken := True; Inc(nErr); Exit;
+	end;
+	if not dirty then Exit;
+	SetEditValue(el, bytes);
+	if Trim(GetEditValue(el)) <> bytes then begin
+		AddMessage('Error: could not update the list of objects that cut ' + Name(e) + ' (MNAM)');
+		IsBroken := True; Inc(nErr);
+	end;
+end;
+
+procedure FixPreCutMaps;
+var
+	i, j, own: Integer;
+	f, e: IInterface;
+begin
+	for i := 0 to FileCount - 1 do begin
+		f := FileByIndex(i);
+		own := PluginByteIn(f);
+		if own < 0 then Continue;
+		for j := 0 to RecordCount(f) - 1 do begin
+			e := RecordByIndex(f, j);
+			if Signature(e) = 'NAVM' then FixPreCutMap(e, own);
+		end;
 	end;
 end;
 
@@ -357,14 +436,14 @@ begin
 	if All.Count <> nOwn then begin
 		AddMessage('Error: ' + PluginName + ' has ' + IntToStr(nOwn) + ' records of its own but the selection has ' +
 			IntToStr(All.Count) + ', nothing changed. Remove any filter, select the plugin itself and run this again.');
-		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
+		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free;
 		Exit;
 	end;
 	nBad := CheckOtherPlugins;
 	if nBad > 0 then begin
 		AddMessage('Error: ' + IntToStr(nBad) + ' records of other plugins sit in the ID range of ' + PluginName + ' above FFFF, where a medium' +
 			' plugin has no room, nothing changed. Give them IDs of 0001-FFFF first (Change FormID), or leave this plugin as it is.');
-		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
+		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free;
 		Exit;
 	end;
 	All.Sort;   // rank, then FormID
@@ -425,6 +504,7 @@ begin
 			if (FormID(e) and $FFFFFF) = slot then Inc(nSame)
 			else if ChangeID(e, slot, 'kept digits') then Inc(nKept);
 		end;
+		FixPreCutMaps;
 		// check the result in the plugin itself, not only the calls that made it
 		nBad := CountOutOfRange;
 		if nBad > 0 then begin
@@ -452,6 +532,12 @@ begin
 		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nOwnIOVR) +
 		' left as they were, ' + IntToStr(nErr) +
 		' errors');
+	if nPreCut > 0 then
+		AddMessage('Info: ' + IntToStr(nPreCut) + ' links from navmeshes to the objects that cut them (MNAM) updated');
+	if nPreCutLost > 0 then
+		AddMessage('Warning: ' + IntToStr(nPreCutLost) + ' links from navmeshes to the objects that cut them (MNAM) point to records' +
+			' above FFFF that do not exist. An earlier version of this script left them behind if this plugin was converted with' +
+			' it: convert it again from the original file to put them right.');
 	if nSCOL > 0 then
 		AddMessage('Warning: ' + IntToStr(nSCOL) + ' static collections (SCOL) got a new FormID. Their meshes are named by it' +
 			' (Meshes\SCOL\' + PluginName + '\CM<FormID>.NIF): rename them as listed in the log.');
@@ -486,7 +572,7 @@ begin
 				' (0x400 is the medium flag; FO4Edit does not display it), header version ' + HeaderVersionText(Plugin) +
 				', Next Object ID ' + IntToHex(MaxUsed + 1, 6) + '. Save it and the plugins whose references changed.');
 	end;
-	All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free;
+	All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free;
 end;
 
 end.

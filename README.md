@@ -48,6 +48,11 @@ cells (precombined meshes and previs files are named by the cell's FormID, and t
 for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
 anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
+Navmeshes list the placed objects that cut them (`MNAM`). FO4Edit's Simple Records option (on by default) hides that list's
+FormIDs, so the script changes them itself. Versions of the script up to beta 11 left them as they were: a plugin converted with one of
+those may have links above FFFF in its navmeshes, which MediumMasters logs as "above the medium limit". Convert it again from
+the original file to put them right.
+
 The script can be run again on a plugin it has already converted, for example after the Creation Kit dropped the flag.
 
 ## Test it (MediumTest.esp and MediumTestPatch.esp)
