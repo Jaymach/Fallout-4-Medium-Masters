@@ -202,8 +202,8 @@ static inline MediumTable* Table() { return &s_live; }
 // stays until the plugins are loaded again (Hook_OpenMediums)
 static volatile uint32_t s_haveMediums = 0;
 
-// A form ID of a medium plugin
-static inline bool IsMediumID(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
+// A form ID in slot FD while that slot is the medium plugins'
+static inline bool InMediumSlot(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
 
 // The live medium file with that index, or null (also for a removed one)
 static inline TESFile* LiveMedium(uint32_t m) {
@@ -564,7 +564,7 @@ static volatile LONG s_terrainMatches = 0;
 // Replaces 0x1401547E0: rcx = form, edx = group label (a file-local FormID), returns al
 static bool __cdecl Hook_FormMatchesGroupLabel(const char* form, uint32_t label) {
     uint32_t id = *(const uint32_t*)(form + 0x14);
-    if (IsMediumID(id) && InTerrainLoad()) {
+    if (InMediumSlot(id) && InTerrainLoad()) {
         bool match = (label & 0xFFFFFF) == (id & 0xFFFF);
         if (match) {
             LONG n = InterlockedIncrement(&s_terrainMatches);
@@ -657,7 +657,7 @@ typedef void (*RegisterDynamicObject_t)(void* visibilityData, void* obj);
 typedef void* (*GetChildNode_t)(void* cell, uint32_t child);
 
 static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
-    if (!IsMediumID(id)) {
+    if (!InMediumSlot(id)) {
         ((UpdateIDto3DMap_t)Addr(0x142809160))(id, landNode);
         return;
     }
@@ -667,7 +667,7 @@ static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
 }
 
 static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
-    if (!IsMediumID(id)) {
+    if (!InMediumSlot(id)) {
         ((AddCallbackForID_t)Addr(0x142809310))(id, cb);
         return;
     }
@@ -688,7 +688,7 @@ static volatile LONG s_refDynamic = 0;          // times a medium previs referen
 static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
     bool isStatic = ((UsesStaticVisibility_t)Addr(0x140401550))(ref, occludes);
     uint32_t id = *(uint32_t*)((char*)ref + 0x14);
-    if (!isStatic || !IsMediumID(id)) return isStatic;
+    if (!isStatic || !InMediumSlot(id)) return isStatic;
     if (((GetExtraByType_t)Addr(0x1400436a0))(*(void**)((char*)ref + 0x100), 0x6D)) ((SetDoorIDOpen_t)Addr(0x1427b0320))(id, false);
     InterlockedIncrement(&s_refDynamic);
     return false;
@@ -1392,7 +1392,7 @@ static void CheckFullSlots() {
                   "this: remove one full plugin, or make one light or medium.");
 }
 
-// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see IsMediumID). Uses rax
+// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see InMediumSlot). Uses rax
 static void AndAnyMedium(Code& c) {
     c.put({0x75, 0x12});                             // jne over the rest
     c.put({0x48, 0xB8}); c.u64((uint64_t)&s_haveMediums);   // mov rax, &s_haveMediums
