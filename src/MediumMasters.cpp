@@ -91,7 +91,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 11";
+static const char kVersionText[] = "1.0.0 beta 12";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -975,6 +975,98 @@ static void ReadSaveMediumList(const char* saveName) {
         haveCoSave ? "F4SE co-save" : ".fos.mm");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Scripts that work out form IDs
+//
+// Some scripts find a record of their own plugin by arithmetic: self.GetFormID() - <self's ID in the plugin> + <the other
+// record's ID>, handed to Game.GetForm. In a full plugin that works for any ID. A converted plugin's records keep the last
+// four digits of their old IDs at best, and the digits above them are the medium number now: old IDs that differ there
+// (32884A and 1C15A5) make the result step out of the plugin's own 64K IDs into another medium plugin's, or out of slot FD.
+// The script then gets nothing, or somebody else's record. (GetFormFromFile has no such trouble: it cuts the ID.)
+//
+// So: remember the medium forms whose IDs a script call stack asked for. When that stack then calls GetForm with an ID that
+// nobody gave it, in a plugin it asked no ID of, the ID is the last one plus such a difference: its last four digits are
+// looked up in the plugin of that last one. IDs that GetFormID ever gave out are left alone, whoever asks: those are kept
+// and compared IDs, not worked out ones.
+
+struct ScriptIDs {
+    uint32_t stackID;
+    uint32_t count;       // of ids in use; ids[0] is the last one asked for
+    uint32_t ids[8];
+    ULONGLONG time;
+};
+static const uint32_t kScriptStacks = 1024;
+static const ULONGLONG kScriptIDLife = 60000;            // ms
+static ScriptIDs s_scriptIDs[kScriptStacks];              // by stack ID, the newer stack wins
+static uint32_t s_idsGivenOut[(1 << 24) / 32];            // one bit for each FDxxxxxx
+static SRWLOCK s_scriptLock = SRWLOCK_INIT;
+static volatile LONG s_scriptIDsFixed = 0;
+
+static void ForgetScriptIDs() {                           // stack IDs start again with every load
+    AcquireSRWLockExclusive(&s_scriptLock);
+    memset(s_scriptIDs, 0, sizeof(s_scriptIDs));
+    ReleaseSRWLockExclusive(&s_scriptLock);
+}
+
+static bool IsMediumID(uint32_t id) { return (id >> 24) == 0xFD && ((id >> 16) & 0xFF) < s_live.count; }
+
+// Form.GetFormID (0x1413ee8c0)
+static uint32_t __cdecl Hook_ScriptGetFormID(void* vm, uint32_t stackID, void* form) {
+    (void)vm;
+    uint32_t id = *(uint32_t*)((char*)form + 0x14);
+    if (!IsMediumID(id)) return id;
+    AcquireSRWLockExclusive(&s_scriptLock);
+    s_idsGivenOut[(id & 0xFFFFFF) >> 5] |= 1u << (id & 31);
+    ScriptIDs* e = &s_scriptIDs[stackID % kScriptStacks];
+    if (e->stackID != stackID) { e->stackID = stackID; e->count = 0; }
+    uint32_t at = 0;
+    while (at < e->count && e->ids[at] != id) at++;
+    if (at == e->count) {
+        if (e->count < 8) e->count++;
+        else at = 7;
+    }
+    memmove(&e->ids[1], &e->ids[0], at * sizeof(uint32_t));
+    e->ids[0] = id;
+    e->time = GetTickCount64();
+    ReleaseSRWLockExclusive(&s_scriptLock);
+    return id;
+}
+
+// The ID a script meant by `id`, or `id`
+static uint32_t ScriptMeantID(uint32_t stackID, uint32_t id) {
+    // The difference of two object IDs is less than a whole slot, so only FC-FE can come from a medium ID
+    if ((id >> 24) < 0xFC || (id >> 24) > 0xFE || (id & 0xFFFF) == 0) return id;
+    uint32_t last = 0;
+    AcquireSRWLockShared(&s_scriptLock);
+    const ScriptIDs* e = &s_scriptIDs[stackID % kScriptStacks];
+    bool known = (id >> 24) == 0xFD && (s_idsGivenOut[(id & 0xFFFFFF) >> 5] >> (id & 31) & 1);
+    if (!known && e->stackID == stackID && e->count && GetTickCount64() - e->time < kScriptIDLife) {
+        last = e->ids[0];
+        for (uint32_t i = 0; i < e->count; i++)
+            if (e->ids[i] >> 16 == id >> 16) last = 0;    // in a plugin it asked an ID of: as it is
+    }
+    ReleaseSRWLockShared(&s_scriptLock);
+    if (!last || !IsMediumID(last)) return id;
+    uint32_t apart = id > last ? id - last : last - id;
+    if (apart > 0xFFFFFF) return id;
+    GetFormByNumericID_t find = (GetFormByNumericID_t)Addr(0x140152c90);
+    uint32_t meant = (last & 0xFFFF0000) | (id & 0xFFFF);
+    if (!find(meant)) return id;
+    if (!IsMediumID(id) && find(id)) return id;           // a record of a full or light plugin: too far off to be chance
+    return meant;
+}
+
+// Game.GetForm (0x1413c5850)
+static void* __cdecl Hook_ScriptGetForm(void* vm, uint32_t stackID, void* unused, uint32_t id) {
+    (void)vm;
+    (void)unused;
+    uint32_t meant = ScriptMeantID(stackID, id);
+    if (meant != id && InterlockedIncrement(&s_scriptIDsFixed) <= 20)
+        Log("script lookup: a script of %s worked out form ID %08X, outside its plugin; it gets %08X",
+            FileName(LiveMedium((meant >> 16) & 0xFF)), id, meant);
+    return ((GetFormByNumericID_t)Addr(0x140152c90))(meant);
+}
+
 static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
     switch (msg->type) {
     case F4SEMessagingInterface::kMessage_PreSaveGame:
@@ -983,6 +1075,7 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
     case F4SEMessagingInterface::kMessage_PreLoadGame:
         InterlockedExchange(&s_f4seMediumResolved, 0);
         InterlockedExchange(&s_f4seMediumDropped, 0);
+        ForgetScriptIDs();
         s_loadingSave = true;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
@@ -1000,6 +1093,7 @@ static void OnF4SEMessage(F4SEMessagingInterface::Message* msg) {
         s_haveSaveMediumNames = false;
         break;
     case F4SEMessagingInterface::kMessage_NewGame:
+        ForgetScriptIDs();
         s_loadingSave = false;
         s_saveMediumNames.clear();
         s_haveSaveMediumNames = false;
@@ -1672,6 +1766,17 @@ static void ApplyDeferred() {
             "plugins may not be drawn");
     }
 
+    // 1d. Scripts that work out form IDs (see Hook_ScriptGetForm)
+    if (GetSetting("bScriptIDs", 1) == 0) Log("script form ID fix off (bScriptIDs=0)");
+    else if (BytesAt(Addr(0x1413ee8c0), "418b4014c3") && BytesAt(Addr(0x1413c5850), "418bc9e938d4d8fe")) {
+        Write5(0x1413ee8c0, 0xE9, AbsJumpStub((void*)&Hook_ScriptGetFormID));
+        Write5(0x1413c5850, 0xE9, AbsJumpStub((void*)&Hook_ScriptGetForm));
+        Log("script form ID fix installed: IDs that scripts work out from a medium form's ID stay in its plugin");
+    } else {
+        Log("ERROR: GetFormID or GetForm does not match 1.10.163 (another plugin patched it?): scripts that work out form IDs "
+            "may get another medium plugin's records");
+    }
+
     // 2. Terrain
     if (GetSetting("bTerrain", 1) == 0) Log("medium terrain fix off (bTerrain=0)");
     else {
@@ -1941,6 +2046,7 @@ __declspec(dllexport) int MM_TestReadSaveSmall(const char* path) {
     std::vector<std::string> names;
     return ReadSaveSmallPlugins(path, &names) ? (int)names.size() : -1;
 }
+__declspec(dllexport) long MM_TestScriptIDsFixed() { return s_scriptIDsFixed; }
 __declspec(dllexport) long MM_TestRefDynamic() { return s_refDynamic; }
 __declspec(dllexport) void MM_TestCheckFullSlots() { s_warnedFullSlots = false; CheckFullSlots(); }
 __declspec(dllexport) long MM_TestLandDynamic() { return s_landDynamic; }
