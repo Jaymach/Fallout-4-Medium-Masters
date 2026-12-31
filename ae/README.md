@@ -1,9 +1,9 @@
 # MediumMasters (JAMMY) for Fallout 4 Anniversary Edition
 
-**0.1.2, test version. It has not been run in the game yet.** For Fallout 4 **1.11.240** with F4SE **0.7.9** only. The OG
+**0.1.3, test version. It has not been run in the game yet.** For Fallout 4 **1.11.240** with F4SE **0.7.9** only. The OG
 version (1.10.163) is a different DLL: don't mix them up.
 
-It is meant to do what the OG version (beta 11) does: up to 256 medium plugins in slot FD, separate from light plugins, 65,535 new
+It is meant to do what the OG version (beta 12) does: up to 256 medium plugins in slot FD, separate from light plugins, 65,535 new
 records each. The plugin format is the same, so the FO4Edit script and the converter should need no AE version.
 
 ## First test
@@ -30,6 +30,11 @@ If the plugin can't find its core code, it changes nothing and says so on screen
 - Other F4SE plugins may not know medium plugins (Base Object Swapper, SPID, RobCo Patcher and others on OG).
 
 ## Changes
+
+0.1.3 (what changed in OG beta 12)
+
+- Fixed: scripts that find a record of their own plugin by calculating with form IDs (`Game.GetForm(self.GetFormID() - ... + ...)`)
+  could get another medium plugin's record, or none, depending on the load order. `bScriptIDs=0` in `MediumMasters.ini` turns this off.
 
 0.1.2 (what changed in OG beta 11)
 

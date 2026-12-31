@@ -54,6 +54,8 @@ enum SigId {
     kWaterRemove,
     kAutoWater,
     kDeleter,
+    kScriptGetFormID,
+    kScriptGetForm,
     kExtCell1,
     kExtCell2,
     kSigCount
@@ -112,6 +114,8 @@ static const Signature kSignatures[kSigCount] = {
     {"WaterRemove", "previs map: water removed", "b9f7ff0000662148208b4f1433d24883c4205fe9????????", 0x13, 0, 0x518b84},
     {"AutoWater", "previs map: generated water", "498bcfe8????????418b4f1433d2e8????????498bcfe8????????", 0xe, 0, 0x7e4b03},
     {"Deleter", "previs map: deleted mesh", "4883bbf00000000074148b4310c1e80ea801750a8b4b1433d2e8????????", 0x19, 0, 0xc2444a},
+    {"ScriptGetFormID", "Form.GetFormID, for scripts", "418b4014c3cccccccccccccccccccccc498b00498bc848ffa0d8000000", 0x0, 0, 0x1144ec0},
+    {"ScriptGetForm", "Game.GetForm, for scripts", "418bc9e9????????cccccccccccccccce9????????cccccccccccccccccccccce9????????", 0x0, 0, 0x1129ec0},
     {"ExtCell1", "exterior cell by name 1", "488b15????????4c8d4d28488b0d????????4c8d4530897d30897d28e8????????", 0x1c, 0, 0xc3f1cf},
     {"ExtCell2", "exterior cell by name 2", "488b0d????????4c8d4c24704c8d442478896c2478488bd6896c2470e8????????", 0x1c, 0, 0xd560c3},
 };
