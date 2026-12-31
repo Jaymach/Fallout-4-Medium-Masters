@@ -54,6 +54,19 @@ var
   before, before2, after: string;
   i: Integer;
 
+// A plugin file with nothing but a header, in the Data folder
+procedure PluginFile(const aName: string; const masters: array of string);
+var s: string; i: Integer; f: TFileStream;
+begin
+  s := 'TES4'#0#0#0#0'................HEDR'#12#0'............CNAM'#2#0'x'#0;
+  for i := 0 to High(masters) do s := s + 'MAST' + Chr(Length(masters[i]) + 1) + #0 + masters[i] + #0'DATA'#8#0#0#0#0#0#0#0#0#0;
+  f := TFileStream.Create(DataPath + aName, fmCreate); f.WriteBuffer(s[1], Length(s)); f.Free;
+end;
+
+function LogText(const plugin: string): string;
+var l: TStringList;
+begin l := TStringList.Create; l.LoadFromFile(ProgramPath + 'Edit Scripts/MediumMasters - ' + plugin + '.log'); Result := l.Text; l.Free; end;
+
 procedure Base(version: Double; const masters: array of string);
 begin
   ResetAll;
@@ -65,6 +78,7 @@ end;
 
 begin
   ProgramPath := IncludeTrailingPathDelimiter(ParamStr(1));
+  DataPath := ProgramPath + 'Data' + PathDelim; Answer := mrYes;
 
   // ---- 1. A plugin with everything, and two plugins that depend on it
   Base(0.95, ['Fallout4.esm']);
@@ -226,6 +240,70 @@ begin
   NewRec(p, 'NAVM', $00000C00, '', []).MNAM := '01 08 01 01 02 00 05 00';
   RunScript(p);
   Check('navmesh cuts: a list that can''t be read is an error', HasMessage('could not read the list') and (p.Flags and $400 = 0));
+
+  // ---- 8. Plugins that depend on it and aren't loaded (audit of 31 December 2026)
+  PluginFile('Loose.esp', ['Fallout4.esm', 'Test Mod.esp']);
+  PluginFile('Unrelated.esp', ['Fallout4.esm', 'Other Test Mod.esp2']);
+  PluginFile('Patch.esp', ['TEST MOD.esp']);
+  PluginFile('Test Mod.esp', ['Fallout4.esm']);
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []);
+  NewFile('Patch.esp', ['Test Mod.esp'], 1.0);
+  before := Snapshot(p); Asked := 0; Answer := mrYes;
+  RunScript(p);
+  Check('not loaded: asked, and on Yes (stop) nothing changed', (Asked = 1) and HasMessage('Loose.esp') and HasMessage('nothing changed') and (Snapshot(p) = before));
+  Check('not loaded: only those that depend on it and aren''t loaded', not HasMessage('Unrelated.esp') and not HasMessage('Patch.esp'));
+  Answer := mrNo; RunScript(p);
+  Check('not loaded: converted on No', HasMessage('Success') and (p.Flags = $400));
+  DeleteFile(DataPath + 'Loose.esp'); Asked := 0; p.Flags := 0; RunScript(p);
+  Check('all loaded: not asked', (Asked = 0) and HasMessage('Success'));
+
+  // ---- 9. Records below 0800 and patches with an old header
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01000123, 'lowGun', []); NewRec(p, 'WEAP', $01010801, 'a', []);
+  d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.95); d2 := NewFile('Else.esp', ['Fallout4.esm'], 0.95);
+  RunScript(p);
+  Check('record below 0800: a patch gets header version 1.0, others don''t', (d.Version = 1.0) and (d2.Version < 1) and HasMessage('Old.esp set to 1.0'));
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []);
+  d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.95);
+  RunScript(p);
+  Check('nothing below 0800: the patch keeps its header', d.Version < 1);
+
+  // ---- 10. Links to records that don't exist
+  Base(1.0, ['Fallout4.esm']);
+  weap := NewRec(p, 'WEAP', $01010801, 'a', []);                           // gets 0801
+  ref := NewRec(p, 'COBJ', $01000900, 'r', [$01000801, $01020801, $01000805, $00099999, $01010801]);
+  d := NewFile('Patch.esp', ['Test Mod.esp'], 1.0);
+  r := NewRec(d, 'FLST', $02000800, 'list', [$01050900]);
+  RunScript(p);
+  Check('dead links: success', HasMessage('Success') and (weap.ID = $01000801));
+  Check('dead link to an ID that a record gets now: to an unused ID', ref.Refs[0] = $0100FFFF);
+  Check('dead link above FFFF: the same', (ref.Refs[1] = $0100FFFF) and (r.Refs[0] = $0100FFFF));
+  Check('dead link to an ID that stays free, and one to another plugin: left', (ref.Refs[2] = $01000805) and (ref.Refs[3] = $00099999));
+  Check('a good link beside them follows its record', ref.Refs[4] = $01000801);
+  Check('the unused ID doesn''t count for Next Object ID', p.NextID = $901);
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $0100FFFF, 'top', []); p.Flags := $400;                // converted before; the patch wasn't loaded then
+  d := NewFile('Patch.esp', ['Test Mod.esp'], 1.0);
+  r := NewRec(d, 'FLST', $02000800, 'list', [$0101FFFF]);
+  RunScript(p);
+  Check('converted before: an old link of a patch is reported, not changed', (r.Refs[0] = $0101FFFF) and HasMessage('Patch.esp points to 01FFFF'));
+
+  // ---- 11. The list of changes: one for each plugin, and later runs don't lose it
+  Base(1.0, ['Fallout4.esm']); p.FileName := 'Mod A.esp';
+  NewRec(p, 'WEAP', $01010801, 'gunA', []); RunScript(p);
+  Base(1.0, ['Fallout4.esm']); p.FileName := 'Mod B.esp';
+  NewRec(p, 'WEAP', $01020802, 'gunB', []); RunScript(p);
+  Check('lists: each plugin has its own', (Pos('010801 -> 000801', LogText('Mod A.esp')) > 0) and (Pos('gunB', LogText('Mod A.esp')) = 0) and
+    (Pos('020802 -> 000802', LogText('Mod B.esp')) > 0));
+  before := LogText('Mod B.esp'); RunScript(p);
+  Check('lists: a run that changes nothing leaves it', LogText('Mod B.esp') = before);
+  NewRec(p, 'WEAP', $01030803, 'gunC', []); RunScript(p);
+  Check('lists: a run that changes more is added', (Pos(before, LogText('Mod B.esp')) = 1) and (Pos('030803 -> 000803', LogText('Mod B.esp')) > 0));
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'NPC_', $01010801, 'npc', []); RunScript(p);
+  Check('NPC warning names both kinds of face file', HasMessage('FaceGeom\Test Mod.esp') and HasMessage('FaceCustomization\Test Mod.esp'));
 
   WriteLn(nPass, ' passed, ', nFail, ' failed');
   if nFail > 0 then Halt(1);

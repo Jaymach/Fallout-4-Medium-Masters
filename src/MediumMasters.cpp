@@ -6,9 +6,8 @@
 // new records without using a full slot.
 //
 // How it works. The engine already has two plugin kinds: full files in slots 00-FD and light (small) files in FE.
-// Medium files are kept in the engine's light-file array, so every loop over light files (opening and loading them,
-// writing the save's plugin list) covers them unchanged. What differs is the form ID they get and how an ID finds
-// its file again; those places are patched:
+// Medium files are a third kind, in a list of this DLL's own, so they count towards neither of the engine's two limits.
+// They get form IDs of their own and are found again by them; the places that do this are patched:
 //   - TESFile::LoadTESInfo keeps the 0x400 flag (the engine masks header flags to 0x391)
 //   - TESFile::AdjustFormIDFileIndex gives medium records FDxxyyyy (every load-time form ID goes through it)
 //   - medium files get a list of their own, outside the full and light arrays: the places that add a file put them there,
@@ -35,9 +34,11 @@
 //     FD000000 | grid | index, so medium IDs would collide with them
 //   - medium LAND is registered as a dynamic object instead, as the game does for LAND made at run time; otherwise a
 //     worldspace with previs would never draw it. The same goes for the references in a medium cell's own previs
+//   - with 254 full plugins and no medium ones, slot FD is the last full plugin's, and all of this leaves it alone
+// Scripts that work out a record's ID from another one's get the record of their own plugin (Form.GetFormID, Game.GetForm).
 // Everything that isn't a medium (FD) form ID goes to the original code, or to ESLTerrainFix's code where it patched
 // first. These sites are patched when F4SE reports all plugins loaded, so the DLL load order doesn't matter.
-// Settings: MediumMasters.ini next to the DLL, [Fixes] bTerrain=1, bPrecombinesPrevis=1 (0 turns a group off).
+// Settings: MediumMasters.ini next to the DLL, [Fixes] bTerrain=1, bPrecombinesPrevis=1, bScriptIDs=1 (0 turns a group off).
 
 #include <windows.h>
 #include <shlobj.h>
@@ -91,7 +92,7 @@ struct F4SEMessagingInterface {
 static const uint32_t kInterface_Messaging = 1;
 static const uint32_t kRuntime_1_10_163 = 0x010A0A30;
 static const uint32_t kPluginVersion = 1;
-static const char kVersionText[] = "1.0.0 beta 12";
+static const char kVersionText[] = "1.0.0 beta 13";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Game layout (1.10.163)
@@ -196,6 +197,14 @@ static inline bool IsMediumFlagged(TESFile* f) {
 static inline uint32_t NextObjectID(TESFile* f) { return *(uint32_t*)((char*)f + 0x330) & 0xFFFFFF; }
 
 static inline MediumTable* Table() { return &s_live; }
+
+// Whose form IDs are FDxxxxxx? The medium plugins', unless there are none and the 254th full plugin has slot FD. The code
+// stubs compare with *s_mediumTop: FD, or a value that no top byte has. (While the lists are being emptied and filled again
+// the last answer stands, so what is unloaded then is treated as it was when it was loaded.)
+static volatile uint32_t s_mediumTopFallback = 0xFD;
+static volatile uint32_t* s_mediumTop = &s_mediumTopFallback;      // in the code cave once that exists
+static void SetMediumTop(bool fullPluginHasFD) { *s_mediumTop = fullPluginHasFD ? 0xFFFFFFFF : 0xFD; }
+static inline bool IsMediumTop(uint32_t id) { return (id >> 24) == *s_mediumTop; }
 
 // The live medium file with that index, or null (also for a removed one)
 static inline TESFile* LiveMedium(uint32_t m) {
@@ -379,6 +388,7 @@ static bool AddMedium(TESFile* file) {
         s_live.medium[m] = file;
         MemoryBarrier();
         s_live.count = m + 1;
+        SetMediumTop(false);
         Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", m, FileName(file), m, m);
         ok = true;
     }
@@ -397,7 +407,12 @@ static bool __cdecl Hook_IsListed(TESFileCollection* coll, TESFile* file) {
 }
 
 // Replaces the GetSmallFile call where a file is put in the full or light array
-static bool __cdecl Hook_IsSmallForCollection(TESFile* file) { return (FileFlags(file) & kFlag_Light) != 0; }
+static bool __cdecl Hook_IsSmallForCollection(TESFile* file) {
+    if (FileFlags(file) & kFlag_Light) return true;
+    TESFileCollection* coll = LiveCollection();
+    if (coll) SetMediumTop(coll->filesSize >= 0xFD && Table()->count == 0);   // this full plugin comes next
+    return false;
+}
 
 // TESDataHandler::HotLoadPlugin has its own copy of that code: 0 full, 1 light, 2 listed as medium
 static uint32_t __cdecl Hook_HotLoadKind(TESFile* file) {
@@ -554,7 +569,7 @@ static volatile LONG s_terrainMatches = 0;
 // Replaces 0x1401547E0: rcx = form, edx = group label (a file-local FormID), returns al
 static bool __cdecl Hook_FormMatchesGroupLabel(const char* form, uint32_t label) {
     uint32_t id = *(const uint32_t*)(form + 0x14);
-    if ((id >> 24) == 0xFD && InTerrainLoad()) {
+    if (IsMediumTop(id) && InTerrainLoad()) {
         bool match = (label & 0xFFFFFF) == (id & 0xFFFF);
         if (match) {
             LONG n = InterlockedIncrement(&s_terrainMatches);
@@ -647,7 +662,7 @@ typedef void (*RegisterDynamicObject_t)(void* visibilityData, void* obj);
 typedef void* (*GetChildNode_t)(void* cell, uint32_t child);
 
 static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
-    if ((id >> 24) != 0xFD) {
+    if (!IsMediumTop(id)) {
         ((UpdateIDto3DMap_t)Addr(0x142809160))(id, landNode);
         return;
     }
@@ -657,7 +672,7 @@ static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
 }
 
 static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
-    if ((id >> 24) != 0xFD) {
+    if (!IsMediumTop(id)) {
         ((AddCallbackForID_t)Addr(0x142809310))(id, cb);
         return;
     }
@@ -678,7 +693,7 @@ static volatile LONG s_refDynamic = 0;          // times a medium previs referen
 static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
     bool isStatic = ((UsesStaticVisibility_t)Addr(0x140401550))(ref, occludes);
     uint32_t id = *(uint32_t*)((char*)ref + 0x14);
-    if (!isStatic || (id >> 24) != 0xFD) return isStatic;
+    if (!isStatic || !IsMediumTop(id)) return isStatic;
     if (((GetExtraByType_t)Addr(0x1400436a0))(*(void**)((char*)ref + 0x100), 0x6D)) ((SetDoorIDOpen_t)Addr(0x1427b0320))(id, false);
     InterlockedIncrement(&s_refDynamic);
     return false;
@@ -1234,6 +1249,10 @@ static bool AllocCave() {
         void* p = VirtualAlloc((void*)a, kCaveSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (p) {
             s_cave = (uint8_t*)p;
+            volatile uint32_t* top = (volatile uint32_t*)s_cave;
+            *top = *s_mediumTop;
+            s_mediumTop = top;
+            s_caveUsed = 16;
             return true;
         }
     }
@@ -1242,9 +1261,11 @@ static bool AllocCave() {
 
 struct Code {
     std::vector<uint8_t> b;
+    size_t topAt = 0;                                  // where the displacement of cmpMediumTop is
     void put(std::initializer_list<uint8_t> x) { b.insert(b.end(), x); }
     void u32(uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
     void u64(uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+    void cmpMediumTop() { put({0x3B, 0x05}); topAt = b.size(); u32(0); }   // cmp eax, [s_mediumTop] (it is in the cave too)
 };
 
 static uint8_t* EmitCave(const Code& c) {
@@ -1252,6 +1273,10 @@ static uint8_t* EmitCave(const Code& c) {
     if (s_caveUsed + c.b.size() > kCaveSize) return nullptr;
     uint8_t* p = s_cave + s_caveUsed;
     memcpy(p, c.b.data(), c.b.size());
+    if (c.topAt) {
+        int32_t d = (int32_t)((intptr_t)s_mediumTop - (intptr_t)(p + c.topAt + 4));
+        memcpy(p + c.topAt, &d, 4);
+    }
     s_caveUsed += c.b.size();
     return p;
 }
@@ -1548,7 +1573,7 @@ static void PatchPrevisDoors() {
     c.put({0x50});                                   // push rax
     c.put({0x89, 0xF8});                             // mov eax, edi
     c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
-    c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    c.cmpMediumTop();                                // cmp eax, FD if it is the medium plugins'
     c.put({0x58});                                   // pop rax  (flags kept)
     c.put({0x75, 0x07});                             // jne other
     c.put({0x81, 0xE7, 0xFF, 0xFF, 0x00, 0x00});     // and edi, 0FFFFh
@@ -1651,7 +1676,7 @@ static void ApplyDeferred() {
         Code c;
         c.put({0x8B, 0xC1});                             // mov eax, ecx     ; eax is free here
         c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
-        c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+        c.cmpMediumTop();                                // cmp eax, FD if it is the medium plugins'
         c.put({0x75, 0x07});                             // jne other
         c.put({0x81, 0xE1, 0x00, 0x00, 0xFF, 0xFF});     // and ecx, 0FFFF0000h
         c.put({0xC3});
@@ -1693,9 +1718,10 @@ static void ApplyDeferred() {
         }
         if (!ok) Log("ERROR: previs map fix not installed: medium references can collide with precombined meshes in previs culling");
         else {
-            // mov eax, ecx; shr eax, 24; cmp eax, 0FDh; jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
+            // mov eax, ecx; shr eax, 24; cmp eax, FD (see s_mediumTop); jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
             Code c;
-            c.put({0x89, 0xC8, 0xC1, 0xE8, 0x18, 0x3D, 0xFD, 0x00, 0x00, 0x00});
+            c.put({0x89, 0xC8, 0xC1, 0xE8, 0x18});
+            c.cmpMediumTop();
             c.put({0x75, 0x00});
             size_t jne = c.b.size() - 1;
             c.put({0xF0, 0xFF, 0x05, 0, 0, 0, 0});           // lock inc dword ptr [rip+X]
@@ -1826,7 +1852,7 @@ static void ApplyDeferred() {
     c.put({0x50});                                   // push rax
     c.put({0x89, 0xC8});                             // mov eax, ecx
     c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
-    c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    c.cmpMediumTop();                                // cmp eax, FD if it is the medium plugins'
     c.put({0x58});                                   // pop rax  (flags kept)
     c.put({0x75, 0x00});                             // jne other (offset set below)
     size_t jneOtherP = c.b.size() - 1;

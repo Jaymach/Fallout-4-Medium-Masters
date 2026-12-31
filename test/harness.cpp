@@ -1625,6 +1625,59 @@ int main(int argc, char** argv) {
         memcpy((void*)A(0x140152c90), saved, 14);
     }
 
+    // 21. 254 full plugins and no medium ones: slot FD is the last full plugin's, and its records are treated as a full
+    // plugin's. Through the game's own code that empties the lists and adds a plugin
+    {
+        TestIsSmall_t adds = isSmall;
+        uint8_t saved[14];
+        memcpy(saved, (void*)A(0x141b107a0), 14);
+        AbsJmpAt((uint8_t*)A(0x141b107a0), (void*)&FakeDoorHash);
+        auto filed = [](uint32_t id) { g_doorKey = 0; ((void (*)(uint32_t, uint8_t))A(0x1427b0320))(id, 1); return g_doorKey; };
+        auto check = [&](const char* when, bool medium) {
+            auto say = [&](const char* what) { static std::string t; t = std::string("slot FD, ") + when + ": " + what; return t.c_str(); };
+            Check(say("previs door key"), filed(0xFD12F00D), medium ? 0xFE00F00D : 0xFE12F00D);
+            Check(say("previs file name"), ecxThunk(0xFD12F00D, previs), medium ? 0xF00D : 0x12F00D);
+            setScope(true);
+            Check(say("terrain label 0112F00D"), label(0xFD12F00D, 0x0112F00D), !medium);
+            Check(say("terrain label 0100F00D"), label(0xFD12F00D, 0x0100F00D), medium);
+            setScope(false);
+            if (!visClash) {
+                uint8_t keep6[6];
+                memcpy(keep6, (void*)A(0x142809160), 6);
+                memcpy((void*)A(0x142809160), "\xB8\x78\x56\x34\x12\xC3", 6);
+                uint32_t r = ((uint32_t (*)(uint32_t, void*))CallTarget(0x1404017fa))(0xFD12F00D, nullptr);
+                Check(say("in the previs object map"), r == 0x12345678, !medium);
+                memcpy((void*)A(0x142809160), keep6, 6);
+            }
+            uint32_t cdx = ecxThunk(0xFD12F00D, CallTarget(0x14035df3d));
+            Check(say(".cdx cell ID keeps"), cdx, medium ? 0xFD120000 : 0xFD000000);
+        };
+        check("medium plugins loaded", true);
+        g.r14 = (uint64_t)dh; g.target = CallTarget(0x1401179fe);
+{
+            uint8_t keep[14];
+            memcpy(keep, (void*)A(0x140133420), 14);
+            AbsJmpAt((uint8_t*)A(0x140133420), (const void*)&FakeClose);
+            ((void (*)(Regs*))(thunkPage))(&g);
+            memcpy((void*)A(0x140133420), keep, 14);
+        }
+        Check("slot FD: the medium list is empty", mediumCount(), 0);
+        check("lists emptied, before they are filled again", true);
+        static void* many[254];
+        for (void*& f : many) f = full;
+        live->files = many;
+        live->fsize = 252; adds(full);
+        check("253rd full plugin added", true);
+        live->fsize = 253; adds(full); live->fsize = 254;
+        check("254th full plugin added", false);
+        adds(light);
+        check("... and a light one after it", false);
+        addCompiled(dh, m1);
+        check("... and a medium one (which gives a warning)", true);
+        live->files = files; live->fsize = 4;
+        memcpy((void*)A(0x141b107a0), saved, 14);
+    }
+
     printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

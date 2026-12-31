@@ -29,21 +29,27 @@ and apply the script. It:
 1. refuses `.esl` files, flagged or not (the game always loads them as light plugins), ESL-flagged plugins (remove the
    flag, save, restart FO4Edit, run again), and a selection that leaves out some of the plugin's own records. It also
    refuses a plugin that another loaded plugin injects records into above FFFF; IDs
-   of records injected at 0001-FFFF are left alone. Plugins with new worldspaces are fine
+   of records injected at 0001-FFFF are left alone. Plugins with new worldspaces are fine. If plugins in the `Data` folder
+   use this one as a master but aren't loaded, it lists them and asks whether to stop: they would keep the old IDs and point
+   to the wrong records in game
 2. plans every ID before changing anything: records at 0001-FFFF that a save can know keep their IDs; everyone else
    tries to keep its lower 4 hex digits, by priority (things saves store by ID first, then object mods and static
    collections, loose mods and effects, then the rest); records that lose out take the lowest free ID from 0800 up
 3. gives every new INFO an IOVR (Override FileName) of `00` plus its current ID, in the plugin and in its overrides, so
    voice files keep their names. An INFO that already has an IOVR keeps it
 4. moves records to free IDs first, then gives the keepers their slots, updating overrides and references in all loaded
-   plugins
+   plugins. Links to records that don't exist stay dead: where another record gets that ID, or the ID is above FFFF (the game
+   would cut it to four digits), they are set to an ID that no record has
 5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF or is
    missing
 6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
-   because FO4Edit doesn't display that flag
-7. logs every renumbered record to `Edit Scripts\MediumMasters.log` (replaced on each run)
+   because FO4Edit doesn't display that flag. If the plugin has records below 0800, plugins that depend on it and have an
+   older header version get 1.0 too, because FO4Edit takes such IDs for the base game's in older ones
+7. logs every renumbered record to `Edit Scripts\MediumMasters - <plugin>.log`, one file for each plugin. A later run that
+   changes IDs is added to it; a run that changes none leaves it alone
 
-Save the plugin and the plugins whose references changed. Check the log for NPCs (FaceGen files are named by FormID),
+Save the plugin and the plugins whose references changed. Check the log for NPCs (their face files, in
+`FaceGenData\FaceGeom` and `FaceCustomization`, are named by FormID),
 cells (precombined meshes and previs files are named by the cell's FormID, and the `.cdx` file has it inside: build them again
 for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
 anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
@@ -144,7 +150,7 @@ and .cdx) are checked on their own: a mismatch there skips only that fix and is 
   (`BGSDistantObjectBlock::Prepare`, `BGSDistantTreeBlock::UpdateTreeVisibility`). LOD of a medium plugin's own references
   may therefore stay visible when the reference is disabled, as with light plugins.
 - At most 253 full plugins (00-FC) together with medium ones. A 254th would share slot FD with them; a message box and the
-  log say so.
+  log say so. Without medium plugins, 254 full ones work as they do without MediumMasters.
 - **Forms in medium plugins in DLL config files.** Checked by running the lookup code of these versions outside the game,
   not in game. Write only the last four digits of the ID (`F00D`, not `FD01F00D`).
   - Base Object Swapper 1.1.0: works.
@@ -256,12 +262,13 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.12.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
+- `release/MediumMasters-1.0.0-beta.13.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
   tested in game with small test plugins: quests find unloaded references of the second medium plugin (interior and
   worldspace), closed medium doors are filed under the ID previs looks up, and `coc` finds a medium plugin's worldspace.
   Beta 10 changed how saves are read (see Saves above). Beta 11 draws the references in a medium cell's own previs, and
   warns on screen about 254 full plugins. Beta 10 and 11 have run with a full mod list (238 full, 23 medium and 3,054 light
   plugins) next to ESLTerrainFix. Beta 12 helps scripts that work out form IDs; that hasn't been tested in game.
+  Beta 13 leaves the last of 254 full plugins alone when there are no medium ones; not tested in game either.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 
