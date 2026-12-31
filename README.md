@@ -43,12 +43,12 @@ and apply the script. It:
 5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF or is
    missing
 6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
-   because FO4Edit doesn't display that flag. If the plugin has records below 0800, plugins that depend on it and have an
-   older header version get 1.0 too, because FO4Edit takes such IDs for the base game's in older ones
+   because FO4Edit doesn't display that flag. Loaded plugins that have this one as a master get header
+   version 1.0 too, if theirs is older (0.95)
 7. logs every renumbered record to `Edit Scripts\MediumMasters - <plugin>.log`, one file for each plugin. A later run that
    changes IDs is added to it; a run that changes none leaves it alone
 
-Save the plugin and the plugins whose references changed. Check the log for NPCs (their face files, in
+Save the plugin and every other plugin that changed. Check the log for NPCs (their face files, in
 `FaceGenData\FaceGeom` and `FaceCustomization`, are named by FormID),
 cells (precombined meshes and previs files are named by the cell's FormID, and the `.cdx` file has it inside: build them again
 for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and

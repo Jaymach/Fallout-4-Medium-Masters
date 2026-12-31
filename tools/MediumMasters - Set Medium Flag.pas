@@ -43,10 +43,10 @@
   Then the plugin is read again: if any record of its own is still outside 0001-FFFF, or one is missing, it is not
   flagged.
 
-  Other plugins with a header version below 1.0 can't point to IDs below 0800 (xEdit takes those for the base game's), so
-  if the plugin has such records, the plugins that depend on it get header version 1.0 too.
+  The plugin always gets header version 1.0, and so do the loaded plugins that have it as a master: one with an older
+  version (0.95) can't point to IDs below 0800, because xEdit takes those for the base game's.
 
-  Last: the header version is set to 1.0, Next Object ID to one above the highest object ID in use (MediumMasters
+  Last: Next Object ID is set to one above the highest object ID in use (MediumMasters
   loads a medium-flagged plugin as a full one when that value is above 010000, so a plugin flagged by accident can't
   lose records), and the medium flag is set.
 
@@ -72,7 +72,7 @@ var
 	PluginName: string;
 	All, Reserved, KeepList, MoveList, Map, Changed, DeadLinks: TStringList;
 	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL, nCELL, nNPC, nPreCut, nPreCutLost, nDead, nDeadLeft: Integer;
-	MinID, MaxUsed, DeadID, LowestID: Cardinal;
+	MinID, MaxUsed, DeadID: Cardinal;
 	OwnTop: string;                 // the first two digits of the plugin's load-order FormIDs
 	IsBroken, SkipPlugins: Boolean;
 
@@ -364,7 +364,8 @@ begin
 	end;
 end;
 
-// Plugins with a header version below 1.0 can't point to IDs below 0800: xEdit reads those as the base game's
+// Header version 1.0 for the plugins that have this one as a master. With an older one they can't point to IDs below 0800:
+// xEdit reads those as the base game's
 procedure RaiseHeaderVersions;
 var
 	i: Integer;
@@ -376,10 +377,10 @@ begin
 		if Copy(HeaderVersionText(f), 1, 1) <> '0' then Continue;
 		if IsEditable(f) then SetNativeValue(HeaderVersionElement(f), 1.0);
 		if Copy(HeaderVersionText(f), 1, 1) = '0' then
-			AddMessage('Warning: set File Header > HEDR > Version of ' + GetFileName(f) + ' to 1.0 by hand. Without it, FO4Edit shows its' +
-				' links to records of ' + PluginName + ' below 0800 as broken')
+			AddMessage('Warning: set File Header > HEDR > Version of ' + GetFileName(f) + ' to 1.0 by hand. Without it, FO4Edit shows' +
+				' any links it has to records of ' + PluginName + ' below 0800 as broken')
 		else
-			AddMessage('Info: header version of ' + GetFileName(f) + ' set to 1.0, because ' + PluginName + ' has records below 0800. Save it too');
+			AddMessage('Info: header version of ' + GetFileName(f) + ' set to 1.0. Save it too');
 	end;
 end;
 
@@ -398,10 +399,7 @@ begin
 		if (id < 1) or (id > $FFFF) then begin
 			Result := Result + 1;
 			if Result <= 20 then AddMessage('Error: ' + Name(r) + ' still has object ID ' + IntToHex(id, 6));
-		end else begin
-			if id > MaxUsed then MaxUsed := id;
-			if id < LowestID then LowestID := id;
-		end;
+		end else if id > MaxUsed then MaxUsed := id;
 	end;
 end;
 
@@ -416,7 +414,7 @@ begin
 	DeadLinks := TStringList.Create;
 	IsBroken := False; SkipPlugins := False;
 	MinID := 1;
-	MaxUsed := 0; DeadID := 0; LowestID := $FFFFFF; OwnTop := ''; nDead := 0; nDeadLeft := 0;
+	MaxUsed := 0; DeadID := 0; OwnTop := ''; nDead := 0; nDeadLeft := 0;
 	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0; nCELL := 0; nNPC := 0; nPreCut := 0; nPreCutLost := 0;
 	Result := 0;
 end;
@@ -756,7 +754,7 @@ begin
 	if IsBroken then
 		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')
 	else begin
-		if LowestID < $800 then RaiseHeaderVersions;
+		RaiseHeaderVersions;
 		// header version 1.0
 		el := HeaderVersionElement(Plugin);
 		SetNativeValue(el, 1.0);
@@ -775,7 +773,7 @@ begin
 		else
 			AddMessage('Success: ' + PluginName + ' is a medium master: record flags ' + IntToHex(flags, 8) +
 				' (0x400 is the medium flag; FO4Edit does not display it), header version ' + HeaderVersionText(Plugin) +
-				', Next Object ID ' + IntToHex(MaxUsed + 1, 6) + '. Save it and the plugins whose references changed.');
+				', Next Object ID ' + IntToHex(MaxUsed + 1, 6) + '. Save it and every other plugin that changed.');
 	end;
 	All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free; DeadLinks.Free;
 end;

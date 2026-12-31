@@ -268,7 +268,7 @@ begin
   NewRec(p, 'WEAP', $01010801, 'a', []);
   d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.95);
   RunScript(p);
-  Check('nothing below 0800: the patch keeps its header', d.Version < 1);
+  Check('nothing below 0800: the patch gets 1.0 all the same', d.Version = 1.0);
 
   // ---- 10. Links to records that don't exist
   Base(1.0, ['Fallout4.esm']);
