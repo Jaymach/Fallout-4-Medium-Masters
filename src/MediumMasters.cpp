@@ -197,6 +197,14 @@ static inline uint32_t NextObjectID(TESFile* f) { return *(uint32_t*)((char*)f +
 
 static inline MediumTable* Table() { return &s_live; }
 
+// Whether slot FD is the medium plugins'. Without any it can be the 254th full plugin's, which needs no special care. Not the
+// count: that is 0 once the game has cleared its lists, when objects of medium plugins may still be on their way out. This
+// stays until the plugins are loaded again (Hook_OpenMediums)
+static volatile uint32_t s_haveMediums = 0;
+
+// A form ID of a medium plugin
+static inline bool IsMediumID(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
+
 // The live medium file with that index, or null (also for a removed one)
 static inline TESFile* LiveMedium(uint32_t m) {
     if (m >= s_live.count) return nullptr;
@@ -378,6 +386,7 @@ static bool AddMedium(TESFile* file) {
         FileSmallIndex(file) = (uint16_t)(m << 4);
         s_live.medium[m] = file;
         MemoryBarrier();
+        s_haveMediums = 1;
         s_live.count = m + 1;
         Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", m, FileName(file), m, m);
         ok = true;
@@ -411,6 +420,7 @@ typedef void (*FileFn_t)(TESFile*);                     // RemoveFromOwnedIDMap 
 
 // ... TESDataHandler::CompileFiles opens them and adds up their record counts (0x1458d3058)
 static void __cdecl Hook_OpenMediums() {
+    s_haveMediums = s_live.count != 0;
     for (uint32_t i = 0; i < s_live.count; i++) {
         TESFile* f = LiveMedium(i);
         if (!f) continue;
@@ -554,7 +564,7 @@ static volatile LONG s_terrainMatches = 0;
 // Replaces 0x1401547E0: rcx = form, edx = group label (a file-local FormID), returns al
 static bool __cdecl Hook_FormMatchesGroupLabel(const char* form, uint32_t label) {
     uint32_t id = *(const uint32_t*)(form + 0x14);
-    if ((id >> 24) == 0xFD && InTerrainLoad()) {
+    if (IsMediumID(id) && InTerrainLoad()) {
         bool match = (label & 0xFFFFFF) == (id & 0xFFFF);
         if (match) {
             LONG n = InterlockedIncrement(&s_terrainMatches);
@@ -647,7 +657,7 @@ typedef void (*RegisterDynamicObject_t)(void* visibilityData, void* obj);
 typedef void* (*GetChildNode_t)(void* cell, uint32_t child);
 
 static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
-    if ((id >> 24) != 0xFD) {
+    if (!IsMediumID(id)) {
         ((UpdateIDto3DMap_t)Addr(0x142809160))(id, landNode);
         return;
     }
@@ -657,7 +667,7 @@ static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
 }
 
 static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
-    if ((id >> 24) != 0xFD) {
+    if (!IsMediumID(id)) {
         ((AddCallbackForID_t)Addr(0x142809310))(id, cb);
         return;
     }
@@ -678,7 +688,7 @@ static volatile LONG s_refDynamic = 0;          // times a medium previs referen
 static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
     bool isStatic = ((UsesStaticVisibility_t)Addr(0x140401550))(ref, occludes);
     uint32_t id = *(uint32_t*)((char*)ref + 0x14);
-    if (!isStatic || (id >> 24) != 0xFD) return isStatic;
+    if (!isStatic || !IsMediumID(id)) return isStatic;
     if (((GetExtraByType_t)Addr(0x1400436a0))(*(void**)((char*)ref + 0x100), 0x6D)) ((SetDoorIDOpen_t)Addr(0x1427b0320))(id, false);
     InterlockedIncrement(&s_refDynamic);
     return false;
@@ -1288,6 +1298,15 @@ static void CheckFullSlots() {
                   "this: remove one full plugin, or make one light or medium.");
 }
 
+// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see IsMediumID). Uses rax
+static void AndAnyMedium(Code& c) {
+    c.put({0x75, 0x12});                             // jne over the rest
+    c.put({0x48, 0xB8}); c.u64((uint64_t)&s_haveMediums);   // mov rax, &s_haveMediums
+    c.put({0x83, 0x38, 0x00});                       // cmp dword ptr [rax], 0
+    c.put({0x0F, 0x95, 0xC0});                       // setne al
+    c.put({0x3C, 0x01});                             // cmp al, 1
+}
+
 // sub rsp,28h; <before>; call [rip+X]; <after>; add rsp,28h; <tail>; ret; X: dq target
 static uint8_t* FrameCave(void* target, std::initializer_list<uint8_t> before, std::initializer_list<uint8_t> after,
                           std::initializer_list<uint8_t> tail) {
@@ -1455,6 +1474,7 @@ static void PatchPrevisDoors() {
     c.put({0x89, 0xF8});                             // mov eax, edi
     c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
     c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    AndAnyMedium(c);
     c.put({0x58});                                   // pop rax  (flags kept)
     c.put({0x75, 0x07});                             // jne other
     c.put({0x81, 0xE7, 0xFF, 0xFF, 0x00, 0x00});     // and edi, 0FFFFh
@@ -1558,6 +1578,7 @@ static void ApplyDeferred() {
         c.put({0x8B, 0xC1});                             // mov eax, ecx     ; eax is free here
         c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
         c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+        AndAnyMedium(c);
         c.put({0x75, 0x07});                             // jne other
         c.put({0x81, 0xE1, 0x00, 0x00, 0xFF, 0xFF});     // and ecx, 0FFFF0000h
         c.put({0xC3});
@@ -1599,9 +1620,10 @@ static void ApplyDeferred() {
         }
         if (!ok) Log("ERROR: previs map fix not installed: medium references can collide with precombined meshes in previs culling");
         else {
-            // mov eax, ecx; shr eax, 24; cmp eax, 0FDh; jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
+            // mov eax, ecx; shr eax, 24; cmp eax, 0FDh; <AndAnyMedium>; jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
             Code c;
             c.put({0x89, 0xC8, 0xC1, 0xE8, 0x18, 0x3D, 0xFD, 0x00, 0x00, 0x00});
+            AndAnyMedium(c);
             c.put({0x75, 0x00});
             size_t jne = c.b.size() - 1;
             c.put({0xF0, 0xFF, 0x05, 0, 0, 0, 0});           // lock inc dword ptr [rip+X]
@@ -1722,6 +1744,7 @@ static void ApplyDeferred() {
     c.put({0x89, 0xC8});                             // mov eax, ecx
     c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
     c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    AndAnyMedium(c);
     c.put({0x58});                                   // pop rax  (flags kept)
     c.put({0x75, 0x00});                             // jne other (offset set below)
     size_t jneOtherP = c.b.size() - 1;
@@ -1880,6 +1903,7 @@ __declspec(dllexport) bool MM_TestResolveHandle(uint64_t h, uint64_t* out) { ret
 __declspec(dllexport) uint8_t MM_TestCompileIndexForIDs(TESFile* f) { return Hook_CompileIndexForIDs(f); }
 __declspec(dllexport) bool MM_TestIsSmallForCollection(TESFile* f) { return Hook_IsSmallForCollection(f); }
 __declspec(dllexport) uint32_t MM_TestMediumCount() { return s_live.count; }
+__declspec(dllexport) uint32_t* MM_TestHaveMediums() { return (uint32_t*)&s_haveMediums; }
 __declspec(dllexport) int MM_TestCheckIntact() { return CheckPatchesIntact("test"); }
 __declspec(dllexport) void MM_TestSetTerrainScope(bool on) { TlsSetValue(g_tls, on ? (void*)1 : nullptr); }
 __declspec(dllexport) uint32_t MM_TestCdxIndex(TESFile* f) { return Hook_CdxIndex(f); }

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 #include <string>
+#include <functional>
 
 typedef bool (*TestPatch_t)(uintptr_t, const char*);
 typedef bool (*TestResolve_t)(uint32_t, uint32_t*);
@@ -676,6 +677,7 @@ int main(int argc, char** argv) {
         Check("clear: the listed mediums closed, not the removed one", g_list == "MediumTwo.esm|MediumThree.esp|", 1);
         Check("clear: their compile index is cleared", m2->b[0x370] == 0xFF && m3->b[0x370] == 0xFF && m1->b[0x370] == 0x77, 1);
         Check("clear: no mediums left", mediumCount(), 0);
+        Check("clear: slot FD stays theirs until the next load", *((uint32_t * (*)()) GetProcAddress(dll, "MM_TestHaveMediums"))(), 1);
         Check("clear: lookup FD01F00D -> none", (uintptr_t)collLookup(live, 0xFD01F00D), 0);
         with({{0x1401204b0, (const void*)&FakeForEach, {}}},
              [&] { Check("mods loaded: none without mediums", ((bool (*)(void*, bool))A(0x140117d00))(dh, false), 0); });
@@ -938,6 +940,14 @@ int main(int argc, char** argv) {
     typedef void (*TestScope_t)(bool);
     typedef uint32_t (*TestCdx_t)(void*);
     typedef uint32_t (*TestPLID_t)(uint32_t, void*);
+    // Runs a check as if no medium plugin were loaded: FD form IDs are then the 254th full plugin's, and stay as they are
+    auto noMediums = [&](const std::function<void()>& check) {
+        uint32_t* have = ((uint32_t * (*)()) GetProcAddress(dll, "MM_TestHaveMediums"))();
+        Check("slot FD is the medium plugins'", *have, 1);
+        *have = 0;
+        check();
+        *have = 1;
+    };
     TestScope_t setScope = (TestScope_t)GetProcAddress(dll, "MM_TestSetTerrainScope");
     TestCdx_t cdxIndex = (TestCdx_t)GetProcAddress(dll, "MM_TestCdxIndex");
     TestPLID_t plid = (TestPLID_t)GetProcAddress(dll, "MM_TestPrecombineLocalID");
@@ -954,6 +964,7 @@ int main(int argc, char** argv) {
                  : "label, medium scope: light FE012ABC vs 01000ABC -> unchanged (no match)", label(0xFE012ABC, 0x01000ABC), esl100);
     Check("label, medium scope: full 03001234 vs 05001234 -> match", label(0x03001234, 0x05001234), 1);
     Check("label, medium scope: full 03001234 vs 05001235 -> no match", label(0x03001234, 0x05001235), 0);
+    noMediums([&] { Check("label, medium scope, 254 full plugins: FD01F00D vs 0101F00D -> match", label(0xFD01F00D, 0x0101F00D), 1); });
     setScope(false);
     if (esl100) Check("label, no scope: light FE012ABC vs 01000ABC -> ESLTerrainFix 1.0.0 match", label(0xFE012ABC, 0x01000ABC), 1);
     Check("terrain call 1 is hooked", (uintptr_t)CallTarget(0x1403a0a8f) != A(0x140130a20), 1);
@@ -978,6 +989,7 @@ int main(int argc, char** argv) {
           ecxThunk(0xFE012ABC, previs), esl ? 0xABC : 0x012ABC);
     Check("previs: full 2A00ABCD -> 00ABCD", ecxThunk(0x2A00ABCD, previs), 0x00ABCD);
     Check("previs: full 0001F4DA -> 01F4DA", ecxThunk(0x0001F4DA, previs), 0x01F4DA);
+    noMediums([&] { Check("previs, 254 full plugins: FD01F00D -> 01F00D", ecxThunk(0xFD01F00D, previs), 0x01F00D); });
 
     // 11b. Previs doors, with the game's own functions: a door is filed (0x1427b0320) under the key that the lookup by
     // the .uvd's ID (0x1427b0800) uses, where the ID is as in the plugin, without the medium index
@@ -992,6 +1004,7 @@ int main(int argc, char** argv) {
         Check("previs door: medium FD00F00D (first medium)", filed(0xFD00F00D), 0xFE00F00D);
         Check("previs door: full 2A01ABCD as before", filed(0x2A01ABCD), asked(0x0101ABCD));
         Check("previs door: vanilla 0001F4DA as before", filed(0x0001F4DA), 0xFE01F4DA);
+        noMediums([&] { Check("previs door, 254 full plugins: FD01F00D", filed(0xFD01F00D), 0xFE01F00D); });
         Check(esl130 ? "previs door: light FE012ABC -> ABC (ESLTerrainFix 1.3)" : "previs door: light FE012ABC unchanged",
               filed(0xFE012ABC), esl130 ? 0xFE000ABC : 0xFE012ABC);
         memcpy((void*)A(0x141b107a0), saved, 14);
@@ -1065,6 +1078,7 @@ int main(int argc, char** argv) {
         Check("cdx refr keys: medium FF -> FDFFF00D", cell(0xFDFF0800, 0x0100F00D), 0xFDFFF00D);
         Check("cdx refr keys: full 2A -> 2A12F00D (unchanged)", cell(0x2A000800, 0x0112F00D), 0x2A12F00D);
         Check("cdx refr keys: Fallout4.esm -> 0001F4DA (unchanged)", cell(0x0000003C, 0x0001F4DA), 0x0001F4DA);
+        noMediums([&] { Check("cdx refr keys, 254 full plugins: FD12F00D", cell(0xFD000800, 0x0112F00D), 0xFD12F00D); });
         Check(esl130 ? "cdx refr keys: light keeps its slot (ESLTerrainFix 1.3)" : "cdx refr keys: light -> FE000ABC (unchanged)",
               cell(0xFE012800, 0x01000ABC), esl130 ? 0xFE012ABC : 0xFE000ABC);
         for (Mock& m : mocks) memcpy((void*)A(m.va), m.saved, 14);
@@ -1170,6 +1184,7 @@ int main(int argc, char** argv) {
             Check("previs map: full 2A000801 registered", vis(0x2A000801, nullptr), 0x12345678);
             Check("previs map: base game 0001F4DA registered", vis(0x0001F4DA, nullptr), 0x12345678);
             Check("previs map: created FF000ABC registered", vis(0xFF000ABC, nullptr), 0x12345678);
+            noMediums([&] { Check("previs map, 254 full plugins: FD01F00D registered", vis(0xFD01F00D, nullptr), 0x12345678); });
             Check("previs map: counter unchanged by others", cnt() - c0, 2);
             memcpy((void*)A(0x142809160), keep6, 6);
             if (landClash) Check("terrain clash: changed site left as found", *(uint8_t*)A(0x1403a1a59), 0x90);
@@ -1225,6 +1240,8 @@ int main(int argc, char** argv) {
                 Check("terrain: full LAND's callback is keyed by its ID", g_vis.cbId == 0x2A000802 && g_vis.cbCell == fakeCell && !g_vis.cbObj, 1);
                 run(0xFE012802, 0xFE012801, 0);
                 Check("terrain: light LAND goes in the map as before", g_vis.mapId == 0xFE012802 && g_vis.cbId == 0xFE012802 && !g_vis.dynObj, 1);
+                noMediums([&] { run(0xFD010802, 0xFD010801, 0); });
+                Check("terrain, 254 full plugins: LAND FD010802 goes in the map", g_vis.mapId == 0xFD010802 && g_vis.cbId == 0xFD010802 && !g_vis.dynObj, 1);
                 *(uint16_t*)(node + 0x132) = 0;                      // no land node
                 run(0xFD010802, 0xFD010801, 0);
                 Check("terrain: medium LAND without a node: nothing registered", !g_vis.dynObj && !g_vis.cbObj && !g_vis.cbId, 1);
@@ -1281,6 +1298,8 @@ int main(int argc, char** argv) {
             run(id, false, false);
             Check("previs refs: other loose references: dynamic, as before", g_vis.dynObj == node3D && g_vis.mapId == id && g_reg.doorCalls == 0, 1);
         }
+        noMediums([&] { run(0xFD01D00D, true, true); });
+        Check("previs refs, 254 full plugins: FD01D00D is left to the map", !g_vis.dynObj && g_reg.doorId == 0xFD01D00D && g_reg.doorCalls == 1, 1);
         *(void**)A(0x145aa4388) = keepPlayer;
         *(void**)A(0x1458d0aa8) = keepData;
         for (int i = 0; i < 7; i++) memcpy((void*)A(fns[i]), keep[i], 14);
