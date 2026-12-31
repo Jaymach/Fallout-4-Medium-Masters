@@ -60,6 +60,8 @@ S=[
 ('WaterRemove','previs map: water removed',0x518b71,0x518b89,0x518b84,0),
 ('AutoWater','previs map: generated water',0x7e4af5,0x7e4b10,0x7e4b03,0),
 ('Deleter','previs map: deleted mesh',0xc24431,0xc2444f,0xc2444a,0),
+('ScriptGetFormID','Form.GetFormID, for scripts',0x1144ec0,0x1144edd,0x1144ec0,0),
+('ScriptGetForm','Game.GetForm, for scripts',0x1129ec0,0x1129ee5,0x1129ec0,0),
 ('ExtCell1','exterior cell by name 1',0xc3f1b3,0xc3f1d4,0xc3f1cf,0),
 ('ExtCell2','exterior cell by name 2',0xd560a7,0xd560c8,0xd560c3,0),
 ]

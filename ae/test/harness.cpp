@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <set>
 #include <vector>
 
 static uint8_t* g_new;   // patched
@@ -154,6 +155,8 @@ static void StreamString(void*, const char* s) { g_list += std::string(s) + "|";
 static int ForEachOne(void*, void*) { return 1; }
 struct NameArr { void** data; uint32_t cap, pad, size; };
 static bool No() { return false; }
+static std::set<uint32_t> g_scriptForms;   // forms by ID, for the script lookups: the "form" is its ID
+static void* FakeScriptForm(uint32_t id) { return g_scriptForms.count(id) ? (void*)(uintptr_t)id : nullptr; }
 static uint32_t g_mapId; static void* g_mapObj; static void* g_dynObj; static uint32_t g_cbId; static void* g_cbObj;
 static void MapUpdate(uint32_t id, void* o) { g_mapId = id; g_mapObj = o; }
 static void DynReg(void*, void* o) { g_dynObj = o; }
@@ -771,6 +774,59 @@ int main(int argc, char** argv) {
         live->files = fulls; live->fsize = 253; MM_TestCheckFullSlots(); Check("full slots: 253 full plugins and mediums: no message", MM_TestWarnings() - shown, 0);
         live->fsize = 254; MM_TestCheckFullSlots(); Check("full slots: 254 full plugins and mediums: message box", MM_TestWarnings() - shown, 1);
         live->files = kept; live->fsize = size;
+    }
+    // 18. Scripts that work out form IDs, through the two functions the game gives its scripts. The arithmetic is the one of
+    // a real mod: found = GetForm(self.GetFormID() - 32884A + id), and GetFormFromFile only if that finds nothing
+    {
+        typedef uint32_t (*ScriptID_t)(void*, uint32_t, void*);
+        typedef void* (*ScriptForm_t)(void*, uint32_t, void*, uint32_t);
+        ScriptID_t getID = (ScriptID_t)(g_new + 0x1144ec0);
+        ScriptForm_t getForm = (ScriptForm_t)(g_new + 0x1129ec0);
+        auto fixedCount = (long (*)())GetProcAddress(dll, "MM_TestScriptIDsFixed");
+        auto message = (void (*)(uint32_t, void*))GetProcAddress(dll, "MM_TestMessage");
+        Fake(0x311b80, (void*)&FakeScriptForm);   // TESForm::GetFormByNumericID; there are 256 mediums since 16
+        struct Form { uint8_t b[0x20]; Form(uint32_t id) { memset(b, 0, sizeof(b)); *(uint32_t*)(b + 0x14) = id; } };
+        uint32_t stack = 5000;
+        // What the script gets for `id`, in the plugin at `m`
+        auto local = [&](uint32_t m, uint32_t id) {
+            Form self(0xFD00884A | m << 16);
+            stack++;
+            return (uint64_t)(uintptr_t)getForm(nullptr, stack, nullptr, getID(nullptr, stack, &self) - 0x32884A + id);
+        };
+        g_scriptForms = {0xFD1715A5, 0xFD0115A5, 0xFD171234, 0xFD0215A5, 0xFD051111, 0xFD171111, 0x03001111, 0xFE012345, 0xFD172345};
+        Check("script IDs: own ID with the same upper digits", local(0x17, 0x321234), 0xFD171234);
+        Check("script IDs: ... needs no help", fixedCount(), 0);
+        Check("script IDs: 1C15A5 from plugin 17 isn't plugin 01's", local(0x17, 0x1C15A5), 0xFD1715A5);
+        Check("script IDs: ... counted", fixedCount(), 1);
+        Check("script IDs: 1C15A5 from plugin 02, below slot FD", local(0x02, 0x1C15A5), 0xFD0215A5);
+        Check("script IDs: no such record in the plugin: as before", local(0x03, 0x1C15A5), 0);
+        g_scriptForms.erase(0xFD0115A5);
+        Check("script IDs: and where the other plugin has none", local(0x17, 0x1C15A5), 0xFD1715A5);
+        g_scriptForms.insert(0xFD0115A5);
+
+        Form self(0xFD17884A), other(0xFD051111), sibling(0xFD052222), full(0x03001111);
+        stack++;
+        getID(nullptr, stack, &self);
+        Check("script IDs: a full plugin's ID is left alone", (uintptr_t)getForm(nullptr, stack, nullptr, 0x03001111), 0x03001111);
+        Check("script IDs: a light plugin's record is left alone", (uintptr_t)getForm(nullptr, stack, nullptr, 0xFE012345), 0xFE012345);
+        stack++;
+        getID(nullptr, stack, &sibling); getID(nullptr, stack, &self);
+        Check("script IDs: worked out from another plugin's form: stays there", (uintptr_t)getForm(nullptr, stack, nullptr, 0xFD051111), 0xFD051111);
+        stack++;
+        getID(nullptr, 77, &other);       // somebody kept this one
+        getID(nullptr, stack, &self);
+        Check("script IDs: an ID that GetFormID gave out is left alone", (uintptr_t)getForm(nullptr, stack, nullptr, 0xFD051111), 0xFD051111);
+        stack++;
+        Check("script IDs: a stack that asked no ID is left alone", (uintptr_t)getForm(nullptr, stack, nullptr, 0xFD0115A5), 0xFD0115A5);
+        getID(nullptr, stack, &full);
+        Check("script IDs: ... nor one that asked a full plugin's", (uintptr_t)getForm(nullptr, stack, nullptr, 0xFD0115A5), 0xFD0115A5);
+        Check("script IDs: GetFormID gives the form's ID", getID(nullptr, stack, &full), 0x03001111);
+        getID(nullptr, 6000, &self);
+        Check("script IDs: another stack's ID doesn't count", (uintptr_t)getForm(nullptr, 6000 + 1024, nullptr, 0xFD0115A5), 0xFD0115A5);
+        Check("script IDs: its own does", (uintptr_t)getForm(nullptr, 6000, nullptr, 0xFD0115A5), 0xFD1715A5);
+        message(2, nullptr);
+        Check("script IDs: forgotten when a save loads", (uintptr_t)getForm(nullptr, 6000, nullptr, 0xFD0115A5), 0xFD0115A5);
+        message(3, nullptr);
     }
     Check("patches intact", MM_TestCheckIntact(), 0); Check("no other warnings shown", MM_TestWarnings(), 1);
     g_new[0x2f91c0] = 0x90; Check("an overwritten core patch is noticed", MM_TestCheckIntact(), 1); Check("... and a warning is shown", MM_TestWarnings(), 2);

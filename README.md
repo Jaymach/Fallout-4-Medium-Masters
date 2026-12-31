@@ -48,6 +48,11 @@ cells (precombined meshes and previs files are named by the cell's FormID, and t
 for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
 anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
+Navmeshes list the placed objects that cut them (`MNAM`). FO4Edit's Simple Records option (on by default) hides that list's
+FormIDs, so the script changes them itself. Versions of the script up to beta 11 left them as they were: a plugin converted with one of
+those may have links above FFFF in its navmeshes, which MediumMasters logs as "above the medium limit". Convert it again from
+the original file to put them right.
+
 The script can be run again on a plugin it has already converted, for example after the Creation Kit dropped the flag.
 
 ## Test it (MediumTest.esp and MediumTestPatch.esp)
@@ -187,12 +192,22 @@ code. Without ESLTerrainFix, everything that isn't medium runs the game's origin
 - **`coc` to an exterior cell by name**: the game searches full plugins only; medium ones are now searched after them
   (calls at 0x140D3F65D and 0x140E9A9F3). Console `help` still doesn't list the cells of light or medium plugins.
 
-Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (both default to on; they only affect medium plugins):
+- **Scripts that work out form IDs**: some scripts find a record of their own plugin with
+  `Game.GetForm(self.GetFormID() - <own old ID> + <other old ID>)`. In a medium plugin the result can land in another medium
+  plugin's IDs (or outside slot FD) when the two old IDs differ above their last four digits, so whether it worked depended on
+  the plugin's place in the load order. `GetFormID` (0x1413EE8C0) now remembers, for each script call stack, the medium forms it
+  gave IDs of, and `GetForm` (0x1413C5850) turns such an ID back into one of the script's own plugin. It does so only if the
+  script asked for no ID in the plugin it landed in, no script was ever given that ID, and its own plugin has a record with those
+  last four digits. As with `GetFormFromFile`, the record must have kept the last four digits of its old ID. The log lists
+  the first 20 (`script lookup: ...`).
+
+Settings, in `Data\F4SE\Plugins\MediumMasters.ini` (all default to on; they only affect medium plugins):
 
 ```ini
 [Fixes]
 bTerrain=1
 bPrecombinesPrevis=1
+bScriptIDs=1
 ```
 
 Each group is checked byte for byte on its own: every site must hold either the 1.10.163 bytes or ESLTerrainFix 1.2's
@@ -241,12 +256,12 @@ and grass.
   follows xEdit 4.1.5's source, but it is not xEdit.
 - `tools/make_test_plugins.py` writes the two test plugins in `testplugins/`.
 - `test/harness.cpp`: the test program. `test/fake_f4se.cpp`: its stand-in for F4SE's serialization interface.
-- `release/MediumMasters-1.0.0-beta.11.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
+- `release/MediumMasters-1.0.0-beta.12.zip`: the plugin built from this source, ready to install with Vortex. Beta 9 was
   tested in game with small test plugins: quests find unloaded references of the second medium plugin (interior and
   worldspace), closed medium doors are filed under the ID previs looks up, and `coc` finds a medium plugin's worldspace.
   Beta 10 changed how saves are read (see Saves above). Beta 11 draws the references in a medium cell's own previs, and
-  warns on screen about 254 full plugins. Those two haven't been tested in game, and none has been tested with a full mod
-  list or next to ESLTerrainFix.
+  warns on screen about 254 full plugins. Beta 10 and 11 have run with a full mod list (238 full, 23 medium and 3,054 light
+  plugins) next to ESLTerrainFix. Beta 12 helps scripts that work out form IDs; that hasn't been tested in game.
 
 **Build** with MinGW-w64: `sh build.sh` (add `-DMM_TEST` for the build the harness loads, `MediumMasters_test.dll`).
 

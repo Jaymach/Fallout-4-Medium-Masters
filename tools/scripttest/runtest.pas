@@ -205,6 +205,28 @@ begin
   RunScript(p);
   Check('reference that can''t be changed: error, not flagged', HasMessage('Close xEdit without saving') and (p.Flags and $400 = 0));
 
+  // ---- 7. The objects that cut a navmesh (MNAM), which xEdit shows as bytes: 010801 keeps 0801, 020801 moves
+  Base(1.0, ['Fallout4.esm']);
+  weap := NewRec(p, 'REFR', $01010801, '', []);
+  clash := NewRec(p, 'REFR', $01020801, '', []);
+  ref := NewRec(p, 'NAVM', $00000C00, '', []);                             // override of a vanilla navmesh
+  ref.MNAM := '01 08 01 01 02 00 05 00 06 00 45 23 01 00 01 00 07 00 01 08 02 01 00 00 01 08 07 01 01 00 01 08';
+  d := NewFile('Patch.esp', ['Test Mod.esp', 'Fallout4.esm'], 1.0);        // here the plugin's records start with 00
+  NewRec(d, 'TES4', 0, '', []);
+  ovr := NewRec(d, 'NAVM', $02000900, '', []);
+  ovr.MNAM := '01 08 01 00 01 00 02 00 01 08 01 01 00 00';
+  RunScript(p);
+  Check('navmesh cuts: success', HasMessage('Success') and (weap.ID = $01000801) and (clash.ID = $01000800));
+  Check('navmesh cuts: changed, with the triangles, vanilla and dead links as they were', ref.MNAM =
+    '01 08 00 01 02 00 05 00 06 00 45 23 01 00 01 00 07 00 00 08 00 01 00 00 01 08 07 01 01 00 01 08');
+  Check('navmesh cuts: changed in another plugin, by its own master list', ovr.MNAM = '01 08 00 00 01 00 02 00 01 08 01 01 00 00');
+  Check('navmesh cuts: dead links reported', HasMessage('point to records above FFFF'));
+  Base(1.0, ['Fallout4.esm']);
+  NewRec(p, 'REFR', $01010801, '', []);
+  NewRec(p, 'NAVM', $00000C00, '', []).MNAM := '01 08 01 01 02 00 05 00';
+  RunScript(p);
+  Check('navmesh cuts: a list that can''t be read is an error', HasMessage('could not read the list') and (p.Flags and $400 = 0));
+
   WriteLn(nPass, ' passed, ', nFail, ' failed');
   if nFail > 0 then Halt(1);
 end.

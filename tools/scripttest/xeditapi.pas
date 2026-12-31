@@ -13,7 +13,7 @@ type
     // record
     Owner: TElem; Sig, EDID: string; ID: Cardinal;       // ID: load-order FormID
     Master: TElem; Overrides, RefBy: TList;
-    Refs: array of Cardinal; IOVR: string; HasIOVR, Locked: Boolean;
+    Refs: array of Cardinal; IOVR, MNAM: string; HasIOVR, Locked: Boolean;
     // value
     What: string; Target: TElem;
   end;
@@ -67,6 +67,7 @@ function GetEditValue(e: IInterface): string;
 procedure SetEditValue(e: IInterface; s: string);
 procedure SetNativeValue(e: IInterface; v: Variant);
 function ElementBySignature(e: IInterface; s: string): IInterface;
+function ElementCount(e: IInterface): integer;
 function ObjectToElement(p: Pointer): IInterface;
 
 implementation
@@ -278,9 +279,13 @@ end;
 function GetEditValue(e: IInterface): string;
 begin
   if e.What = 'IOVR' then Result := e.Target.IOVR
+  else if e.What = 'MNAM' then Result := e.Target.MNAM
   else if e.What = 'HEDR\Version' then Result := FormatFloat('0.000000', e.Target.Version) else Fail('GetEditValue');
 end;
-procedure SetEditValue(e: IInterface; s: string); begin if e.What <> 'IOVR' then Fail('SetEditValue'); e.Target.IOVR := s; end;
+procedure SetEditValue(e: IInterface; s: string); begin
+  if e.What = 'MNAM' then e.Target.MNAM := s
+  else if e.What = 'IOVR' then e.Target.IOVR := s else Fail('SetEditValue');
+end;
 procedure SetNativeValue(e: IInterface; v: Variant);
 begin
   if e.What = 'HEDR\Version' then e.Target.Version := v
@@ -289,8 +294,10 @@ end;
 function ElementBySignature(e: IInterface; s: string): IInterface;
 begin
   Result := nil;
-  if (s <> 'IOVR') or not e.HasIOVR then Exit;
+  if not (((s = 'IOVR') and e.HasIOVR) or ((s = 'MNAM') and (e.MNAM <> ''))) then Exit;
   Result := TElem.Create; Result.Kind := ekValue; Result.What := s; Result.Target := e;
 end;
+// MNAM is plain bytes, as with xEdit's Simple Records
+function ElementCount(e: IInterface): integer; begin Result := 0; end;
 function ObjectToElement(p: Pointer): IInterface; begin Result := TElem(p); end;
 end.
