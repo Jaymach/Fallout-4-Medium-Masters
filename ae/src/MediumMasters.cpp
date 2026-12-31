@@ -220,8 +220,8 @@ static inline MediumTable* Table() { return &s_live; }
 // stays until the plugins are loaded again (Hook_OpenMediums)
 static volatile uint32_t s_haveMediums = 0;
 
-// A form ID of a medium plugin
-static inline bool IsMediumID(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
+// A form ID in slot FD while that slot is the medium plugins'
+static inline bool InMediumSlot(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
 
 // The live medium file with that index, or null (also for a removed one)
 static inline TESFile* LiveMedium(uint32_t m) {
@@ -558,7 +558,7 @@ static volatile LONG s_terrainMatches = 0;
 // Replaces the game's check: rcx = form, edx = group label (a file-local FormID), returns al
 static bool __cdecl Hook_FormMatchesGroupLabel(const char* form, uint32_t label) {
     uint32_t id = *(const uint32_t*)(form + 0x14);
-    if (IsMediumID(id) && InTerrainLoad()) {
+    if (InMediumSlot(id) && InTerrainLoad()) {
         bool match = (label & 0xFFFFFF) == (id & 0xFFFF);
         if (match) {
             LONG n = InterlockedIncrement(&s_terrainMatches);
@@ -639,7 +639,7 @@ static bool Hook_F4SEResolveFormId(uint32_t formId, uint32_t* formIdOut) {
 // node. TESObjectLAND::Detach3D always takes back both kinds of registration. Calling this for a cell that is loaded
 // but not attached is safe: TESObjectLAND::UpdateCullState hides the terrain until the cell is attached.
 static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
-    if (!IsMediumID(id)) {
+    if (!InMediumSlot(id)) {
         g_game.updateMap(id, landNode);
         return;
     }
@@ -649,7 +649,7 @@ static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
 }
 
 static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
-    if (!IsMediumID(id)) {
+    if (!InMediumSlot(id)) {
         g_game.callbackForID(id, cb);
         return;
     }
@@ -673,7 +673,7 @@ static volatile LONG s_refDynamic = 0;          // times a medium previs referen
 static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
     bool isStatic = s_usesStaticVisibility(ref, occludes);
     uint32_t id = *(uint32_t*)((char*)ref + 0x14);
-    if (!isStatic || !IsMediumID(id)) return isStatic;
+    if (!isStatic || !InMediumSlot(id)) return isStatic;
     if (s_getExtraByType(*(void**)((char*)ref + 0x100), 0x6D)) s_setDoorIDOpen(id, false);
     InterlockedIncrement(&s_refDynamic);
     return false;
@@ -1352,7 +1352,7 @@ static void PatchRegion(uintptr_t at, size_t length, std::initializer_list<uint8
     WriteBytes(at, v);
 }
 
-// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see IsMediumID). Uses rax
+// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see InMediumSlot). Uses rax
 static void AndAnyMedium(Code& c) {
     c.put({0x75, 0x12});                             // jne over the rest
     c.put({0x48, 0xB8}); c.u64((uint64_t)&s_haveMediums);   // mov rax, &s_haveMediums
