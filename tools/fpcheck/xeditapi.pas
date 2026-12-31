@@ -3,7 +3,14 @@ unit xeditapi;
 interface
 uses SysUtils, Classes;
 type IInterface = IUnknown;
-var ProgramPath: string;
+type TMsgDlgType = (mtWarning, mtConfirmation); TMsgDlgBtn = (mbYes, mbNo); TMsgDlgButtons = set of TMsgDlgBtn;
+const mrYes = 6; mrNo = 7;
+var ProgramPath, DataPath: string;
+function MessageDlg(const s: string; t: TMsgDlgType; b: TMsgDlgButtons; h: integer): integer;
+function ElementCount(e: IInterface): integer;
+function CanContainFormIDs(e: IInterface): boolean;
+function LinksTo(e: IInterface): IInterface;
+function GetNativeValue(e: IInterface): Variant;
 function GetFileName(e: IInterface): string;
 function GetFile(e: IInterface): IInterface;
 function Signature(e: IInterface): string;
@@ -48,6 +55,11 @@ function ObjFromIntf(e: IInterface): TObject;
 function IntfPtr(e: IInterface): Pointer;
 function FormID(e: IInterface): cardinal;
 implementation
+function MessageDlg(const s: string; t: TMsgDlgType; b: TMsgDlgButtons; h: integer): integer; begin Result := 0; end;
+function ElementCount(e: IInterface): integer; begin Result := 0; end;
+function CanContainFormIDs(e: IInterface): boolean; begin Result := False; end;
+function LinksTo(e: IInterface): IInterface; begin Result := nil; end;
+function GetNativeValue(e: IInterface): Variant; begin Result := 0; end;
 function GetFileName(e: IInterface): string; begin Result := ''; end;
 function GetFile(e: IInterface): IInterface; begin Result := nil; end;
 function Signature(e: IInterface): string; begin Result := ''; end;

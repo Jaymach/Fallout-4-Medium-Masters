@@ -16,5 +16,5 @@ implementation
 ''', 1)
 open('scriptcheck.pas', 'w').write(s)
 PY
+trap 'rm -f scriptcheck.pas scriptcheck.o scriptcheck.ppu xeditapi.o xeditapi.ppu' EXIT
 fpc -Mdelphi scriptcheck.pas
-rm -f scriptcheck.pas scriptcheck.o scriptcheck.ppu xeditapi.o xeditapi.ppu

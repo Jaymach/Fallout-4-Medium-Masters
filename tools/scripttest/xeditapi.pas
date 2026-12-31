@@ -15,11 +15,14 @@ type
     Master: TElem; Overrides, RefBy: TList;
     Refs: array of Cardinal; IOVR, MNAM: string; HasIOVR, Locked: Boolean;
     // value
-    What: string; Target: TElem;
+    What: string; Target: TElem; Index: Integer;
   end;
   IInterface = TElem;
+  TMsgDlgType = (mtWarning, mtConfirmation); TMsgDlgBtn = (mbYes, mbNo); TMsgDlgButtons = set of TMsgDlgBtn;
+const mrYes = 6; mrNo = 7;
 var
-  ProgramPath: string;
+  ProgramPath, DataPath: string;
+  Answer, Asked: Integer;                                  // to MessageDlg
   Files: TList;
   Messages: TStringList;
 // building test data
@@ -68,6 +71,10 @@ procedure SetEditValue(e: IInterface; s: string);
 procedure SetNativeValue(e: IInterface; v: Variant);
 function ElementBySignature(e: IInterface; s: string): IInterface;
 function ElementCount(e: IInterface): integer;
+function CanContainFormIDs(e: IInterface): boolean;
+function LinksTo(e: IInterface): IInterface;
+function GetNativeValue(e: IInterface): Variant;
+function MessageDlg(const s: string; t: TMsgDlgType; b: TMsgDlgButtons; h: integer): integer;
 function ObjectToElement(p: Pointer): IInterface;
 
 implementation
@@ -221,6 +228,9 @@ end;
 function Name(e: IInterface): string; begin Result := e.EDID + ' [' + e.Sig + ':' + Key(e.ID) + ']'; end;
 function ElementByIndex(e: IInterface; i: integer): IInterface;
 begin
+  if e.Kind = ekRecord then begin                          // its references, as links that are elements of it
+    Result := TElem.Create; Result.Kind := ekValue; Result.What := 'REF'; Result.Target := e; Result.Index := i; Exit;
+  end;
   if (e.Kind <> ekFile) or (i <> 0) then Fail('ElementByIndex');
   Result := TElem.Create; Result.Kind := ekHeader; Result.Target := e;
 end;
@@ -278,7 +288,10 @@ begin
 end;
 function GetEditValue(e: IInterface): string;
 begin
-  if e.What = 'IOVR' then Result := e.Target.IOVR
+  if e.What = 'REF' then begin
+    Result := '[' + Key(e.Target.Refs[e.Index]) + ']';
+    if LinksTo(e) = nil then Result := Result + ' <Error: Could not be resolved>';
+  end else if e.What = 'IOVR' then Result := e.Target.IOVR
   else if e.What = 'MNAM' then Result := e.Target.MNAM
   else if e.What = 'HEDR\Version' then Result := FormatFloat('0.000000', e.Target.Version) else Fail('GetEditValue');
 end;
@@ -286,9 +299,24 @@ procedure SetEditValue(e: IInterface; s: string); begin
   if e.What = 'MNAM' then e.Target.MNAM := s
   else if e.What = 'IOVR' then e.Target.IOVR := s else Fail('SetEditValue');
 end;
+function CanContainFormIDs(e: IInterface): boolean; begin Result := True; end;
+function LinksTo(e: IInterface): IInterface;
+var i: Integer;
+begin
+  Result := nil;
+  if e.What <> 'REF' then Exit;
+  for i := 0 to Files.Count - 1 do begin Result := FindRec(TElem(Files[i]), e.Target.Refs[e.Index]); if Result <> nil then Exit; end;
+end;
+function GetNativeTop(e: TElem): Cardinal; begin Result := e.Target.Refs[e.Index] shr 24; end;
+function GetNativeValue(e: IInterface): Variant; begin Result := e.Target.Refs[e.Index]; end;
+function MessageDlg(const s: string; t: TMsgDlgType; b: TMsgDlgButtons; h: integer): integer;
+begin Inc(Asked); Result := Answer; end;
 procedure SetNativeValue(e: IInterface; v: Variant);
 begin
-  if e.What = 'HEDR\Version' then e.Target.Version := v
+  if e.What = 'REF' then begin                             // in the numbering of the record's own file
+    if e.Target.Locked then Fail('not editable');
+    e.Target.Refs[e.Index] := (GetNativeTop(e) shl 24) or (Cardinal(v) and $FFFFFF); IndexList := nil; e.Target.Owner.Modified := True;
+  end else if e.What = 'HEDR\Version' then e.Target.Version := v
   else if e.What = 'HEDR\Next Object ID' then e.Target.NextID := v else Fail('SetNativeValue');
 end;
 function ElementBySignature(e: IInterface; s: string): IInterface;
@@ -298,6 +326,6 @@ begin
   Result := TElem.Create; Result.Kind := ekValue; Result.What := s; Result.Target := e;
 end;
 // MNAM is plain bytes, as with xEdit's Simple Records
-function ElementCount(e: IInterface): integer; begin Result := 0; end;
+function ElementCount(e: IInterface): integer; begin if e.Kind = ekRecord then Result := Length(e.Refs) else Result := 0; end;
 function ObjectToElement(p: Pointer): IInterface; begin Result := TElem(p); end;
 end.

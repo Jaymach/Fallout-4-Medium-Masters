@@ -6,7 +6,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cp "$here/xeditapi.pas" "$here/runtest.pas" "$work/"
-mkdir "$work/Edit Scripts"
+mkdir "$work/Edit Scripts" "$work/Data"
 SCRIPT="$here/../MediumMasters - Set Medium Flag.pas" OUT="$work/scriptcheck.pas" python3 - <<'PY'
 import os
 s = open(os.environ['SCRIPT'], encoding='utf-8').read().replace('\r', '')
