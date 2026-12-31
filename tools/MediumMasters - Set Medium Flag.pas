@@ -625,6 +625,7 @@ begin
 			Exit;
 		end;
 	end;
+	RaiseHeaderVersions;    // first: xEdit doesn't see links to IDs below 0800 in a plugin with an old header, so it can't update them
 	converted := True;
 	for i := 0 to All.Count - 1 do begin
 		e := ObjectToElement(All.Objects[i]);
@@ -754,7 +755,6 @@ begin
 	if IsBroken then
 		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')
 	else begin
-		RaiseHeaderVersions;
 		// header version 1.0
 		el := HeaderVersionElement(Plugin);
 		SetNativeValue(el, 1.0);
