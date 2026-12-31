@@ -215,6 +215,14 @@ static inline uint32_t NextObjectID(TESFile* f) { return *(uint32_t*)((char*)f +
 
 static inline MediumTable* Table() { return &s_live; }
 
+// Whether slot FD is the medium plugins'. Without any it can be the 254th full plugin's, which needs no special care. Not the
+// count: that is 0 once the game has cleared its lists, when objects of medium plugins may still be on their way out. This
+// stays until the plugins are loaded again (Hook_OpenMediums)
+static volatile uint32_t s_haveMediums = 0;
+
+// A form ID in slot FD while that slot is the medium plugins'
+static inline bool InMediumSlot(uint32_t id) { return (id >> 24) == 0xFD && s_haveMediums != 0; }
+
 // The live medium file with that index, or null (also for a removed one)
 static inline TESFile* LiveMedium(uint32_t m) {
     if (m >= s_live.count) return nullptr;
@@ -396,6 +404,7 @@ static bool AddMedium(TESFile* file) {
         FileSmallIndex(file) = (uint16_t)(m << 4);
         s_live.medium[m] = file;
         MemoryBarrier();
+        s_haveMediums = 1;
         s_live.count = m + 1;
         Log("medium %02X: %s (form IDs FD%02X0001-FD%02XFFFF)", m, FileName(file), m, m);
         ok = true;
@@ -419,6 +428,7 @@ static void __cdecl Hook_AddFile(char* dataHandler, TESFile* file) {
 // What the engine does with every file of its two arrays, for the medium list:
 // ... TESDataHandler::CompileFiles opens them and adds up their record counts
 static void __cdecl Hook_OpenMediums() {
+    s_haveMediums = s_live.count != 0;
     for (uint32_t i = 0; i < s_live.count; i++) {
         TESFile* f = LiveMedium(i);
         if (!f) continue;
@@ -548,7 +558,7 @@ static volatile LONG s_terrainMatches = 0;
 // Replaces the game's check: rcx = form, edx = group label (a file-local FormID), returns al
 static bool __cdecl Hook_FormMatchesGroupLabel(const char* form, uint32_t label) {
     uint32_t id = *(const uint32_t*)(form + 0x14);
-    if ((id >> 24) == 0xFD && InTerrainLoad()) {
+    if (InMediumSlot(id) && InTerrainLoad()) {
         bool match = (label & 0xFFFFFF) == (id & 0xFFFF);
         if (match) {
             LONG n = InterlockedIncrement(&s_terrainMatches);
@@ -629,7 +639,7 @@ static bool Hook_F4SEResolveFormId(uint32_t formId, uint32_t* formIdOut) {
 // node. TESObjectLAND::Detach3D always takes back both kinds of registration. Calling this for a cell that is loaded
 // but not attached is safe: TESObjectLAND::UpdateCullState hides the terrain until the cell is attached.
 static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
-    if ((id >> 24) != 0xFD) {
+    if (!InMediumSlot(id)) {
         g_game.updateMap(id, landNode);
         return;
     }
@@ -639,7 +649,7 @@ static void __cdecl Hook_LandUpdateMap(uint32_t id, void* landNode) {
 }
 
 static void __cdecl Hook_LandAddCallback(uint32_t id, const VisCallback* cb) {
-    if ((id >> 24) != 0xFD) {
+    if (!InMediumSlot(id)) {
         g_game.callbackForID(id, cb);
         return;
     }
@@ -663,7 +673,7 @@ static volatile LONG s_refDynamic = 0;          // times a medium previs referen
 static bool __cdecl Hook_RegisterStaticRef(void* ref, bool* occludes) {
     bool isStatic = s_usesStaticVisibility(ref, occludes);
     uint32_t id = *(uint32_t*)((char*)ref + 0x14);
-    if (!isStatic || (id >> 24) != 0xFD) return isStatic;
+    if (!isStatic || !InMediumSlot(id)) return isStatic;
     if (s_getExtraByType(*(void**)((char*)ref + 0x100), 0x6D)) s_setDoorIDOpen(id, false);
     InterlockedIncrement(&s_refDynamic);
     return false;
@@ -1100,6 +1110,7 @@ struct Signature {
 };
 #include "signatures.h"
 static uintptr_t s_site[kSigCount];   // 0: not found
+static std::vector<uint8_t> s_seen[kSigCount];   // the optional places' code at startup, see DropChangedSites
 
 // Finds every signature in the game's code. Each has to be there exactly once.
 static bool FindSites() {
@@ -1163,6 +1174,28 @@ static bool FindSites() {
         if (kSignatures[s].core) ok = false;
     }
     return ok;
+}
+
+static void RememberOptionalSites() {
+    for (int s = 0; s < kSigCount; s++) {
+        s_seen[s].clear();
+        if (kSignatures[s].core || !s_site[s] || s == kFaceGeom || s == kAnyMods) continue;   // these two are patched already
+        const uint8_t* start = (const uint8_t*)(s_site[s] - kSignatures[s].offset);
+        s_seen[s].assign(start, start + strlen(kSignatures[s].code) / 2);
+    }
+}
+
+// The optional places are patched after every F4SE plugin has loaded. One that another plugin has changed since startup is
+// left to it: overwriting it would undo that plugin's fix, and calls to the game's functions are read from the code there
+static void DropChangedSites() {
+    for (int s = 0; s < kSigCount; s++) {
+        if (s_seen[s].empty() || !s_site[s]) continue;
+        uintptr_t start = s_site[s] - kSignatures[s].offset;
+        if (memcmp((const void*)start, s_seen[s].data(), s_seen[s].size()) == 0) continue;
+        Log("WARNING: %s (%s) at %07llX was changed by another plugin after startup; that fix is left out", kSignatures[s].name,
+            kSignatures[s].what, (unsigned long long)(s_site[s] - g_base));
+        s_site[s] = 0;
+    }
 }
 
 static uintptr_t Rel32At(uintptr_t at) {   // target of the relative address stored at `at`, which ends its instruction
@@ -1317,6 +1350,15 @@ static void PatchRegion(uintptr_t at, size_t length, std::initializer_list<uint8
     }
     while (v.size() < length) v.push_back(0x90);
     WriteBytes(at, v);
+}
+
+// Follows "cmp eax, 0FDh": keeps "equal" only if there are medium plugins (see InMediumSlot). Uses rax
+static void AndAnyMedium(Code& c) {
+    c.put({0x75, 0x12});                             // jne over the rest
+    c.put({0x48, 0xB8}); c.u64((uint64_t)&s_haveMediums);   // mov rax, &s_haveMediums
+    c.put({0x83, 0x38, 0x00});                       // cmp dword ptr [rax], 0
+    c.put({0x0F, 0x95, 0xC0});                       // setne al
+    c.put({0x3C, 0x01});                             // cmp al, 1
 }
 
 // sub rsp,28h; <before>; call [rip+X]; <after>; add rsp,28h; <tail>; ret; X: dq target
@@ -1488,6 +1530,8 @@ static bool ApplyPatches() {
                     FrameCave((void*)&Hook_AnyMedium, {}, {},
                               {0x0F, 0xB6, 0xC0, 0x0F, 0xB6, 0x4C, 0x24, 0x40, 0x09, 0xC8}), {}, 0);
 
+    RememberOptionalSites();
+
     int core = 0;
     for (int s = 0; s < kSigCount; s++) core += kSignatures[s].core;
     Log("patched %d core sites; code at %p", core, s_cave);
@@ -1526,6 +1570,7 @@ static uint8_t* LowIDStub(std::initializer_list<uint8_t> movEax, std::initialize
     c.put(movEax);
     c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
     c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+    AndAnyMedium(c);
     c.put({0x58});                                   // pop rax  (flags kept)
     c.put({0x75, 0x07});                             // jne other
     c.put(andReg); c.put({0xFF, 0xFF, 0x00, 0x00});  // and reg, 0FFFFh
@@ -1571,6 +1616,7 @@ static void PatchPrecombines() {
         c.put({0x8B, 0xC1});                             // mov eax, ecx     ; eax is free here
         c.put({0xC1, 0xE8, 0x18});                       // shr eax, 24
         c.put({0x3D, 0xFD, 0x00, 0x00, 0x00});           // cmp eax, 0FDh
+        AndAnyMedium(c);
         c.put({0x75, 0x07});                             // jne other
         c.put({0x81, 0xE1, 0x00, 0x00, 0xFF, 0xFF});     // and ecx, 0FFFF0000h
         c.put({0xC3});
@@ -1598,9 +1644,10 @@ static void PatchPrevisMap() {
         return;
     }
     g_game.updateMap = (UpdateIDto3DMap_t)target;
-    // mov eax, ecx; shr eax, 24; cmp eax, 0FDh; jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
+    // mov eax, ecx; shr eax, 24; cmp eax, 0FDh; <AndAnyMedium>; jne on; lock inc [count]; ret; on: jmp UpdateIDto3DMap
     Code c;
     c.put({0x89, 0xC8, 0xC1, 0xE8, 0x18, 0x3D, 0xFD, 0x00, 0x00, 0x00});
+    AndAnyMedium(c);
     c.put({0x75, 0x00});
     size_t jne = c.b.size() - 1;
     c.put({0xF0, 0xFF, 0x05, 0, 0, 0, 0});           // lock inc dword ptr [rip+X]
@@ -1721,6 +1768,7 @@ static void PatchPrevis() {
 static void ApplyDeferred() {
     if (!s_corePatched || s_deferredDone) return;
     s_deferredDone = true;
+    DropChangedSites();
     s_writing = kOptional;
     uintptr_t cell = s_site[kExtCell1] ? CallAt(s_site[kExtCell1]) : 0;
     if (cell && s_site[kExtCell2] && CallAt(s_site[kExtCell2]) == cell) {
@@ -1833,18 +1881,22 @@ __declspec(dllexport) F4SEPluginVersionData F4SEPlugin_Version = {
 #ifdef MM_TEST
 static int s_testWarnings = 0;
 __declspec(dllexport) int MM_TestWarnings() { return s_testWarnings; }
+static void (*s_testBeforeDeferred)() = nullptr;   // stands in for a plugin that loads after this one
+__declspec(dllexport) void MM_TestSetBeforeDeferred(void (*fn)()) { s_testBeforeDeferred = fn; }
 // Test entry: patch an executable image mapped at `base` (the test harness maps Fallout4.exe itself)
 __declspec(dllexport) bool MM_TestPatch(uintptr_t base, const char* logPath) {
     g_log = fopen(logPath, "w");
     g_base = base;
     s_showWarning = [](const char*) { s_testWarnings++; };
     s_corePatched = ApplyPatches();
+    if (s_testBeforeDeferred) s_testBeforeDeferred();
     if (s_corePatched) ApplyDeferred();
     return s_corePatched;
 }
 __declspec(dllexport) bool MM_TestResolve(uint32_t id, uint32_t* out) { return Hook_F4SEResolveFormId(id, out); }
 __declspec(dllexport) bool MM_TestResolveHandle(uint64_t h, uint64_t* out) { return Hook_F4SEResolveHandle(h, out); }
 __declspec(dllexport) uint32_t MM_TestMediumCount() { return s_live.count; }
+__declspec(dllexport) uint32_t* MM_TestHaveMediums() { return (uint32_t*)&s_haveMediums; }
 __declspec(dllexport) int MM_TestCheckIntact() { return CheckPatchesIntact("test"); }
 __declspec(dllexport) void MM_TestSetTerrainScope(bool on) { TlsSetValue(g_tls, on ? (void*)1 : nullptr); }
 __declspec(dllexport) uint32_t MM_TestCdxIndex(TESFile* f) { return Hook_CdxIndex(f); }
