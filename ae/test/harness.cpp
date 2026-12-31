@@ -191,8 +191,8 @@ static uint8_t* Map(const std::vector<uint8_t>& file, uint64_t base) {
 }
 
 // lateclash: what a plugin that loads after this one changes. A terrain call becomes a jump, the call that asks about a
-// previs reference goes elsewhere, a previs map call and the door key are other code
-static const struct { uint32_t at; uint8_t to; } kLate[] = {{0x4b6f44, 0xE9}, {0x509088, 0x11}, {0x50c5e6, 0x90}, {0x21b4388, 0xCC}};
+// previs reference goes elsewhere, a previs map call and the door key are other code, GetFormID becomes a jump
+static const struct { uint32_t at; uint8_t to; } kLate[] = {{0x4b6f44, 0xE9}, {0x509088, 0x11}, {0x50c5e6, 0x90}, {0x21b4388, 0xCC}, {0x1144ec0, 0xE9}};
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -232,6 +232,7 @@ int main(int argc, char** argv) {
         Check("late change: previs reference call left out", same(0x509087, 1) && same(0x509089, 3), 1);
         Check("late change: previs map fix left out whole", same(0x4b8085, 0x24) && same(0xc2444a, 5) && same(0x50c5e7, 4), 1);
         Check("late change: door key left out", same(0x21b4389, 5), 1);
+        Check("late change: script ID fix left out whole", same(0x1144ec1, 4) && same(0x1129ec0, 8), 1);
         Check("late change: the other optional fixes are in", !same(0x48bee2, 5) && !same(0x48522b, 5) && !same(0x4d54cb, 5) && !same(0x490a19, 5) && !same(0xc3f1cf, 5), 1);
         Check("late change: patches intact", MM_TestCheckIntact(), 0);
         printf("%d passed, %d failed\n", g_pass, g_fail); return g_fail != 0;

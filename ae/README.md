@@ -1,6 +1,6 @@
 # MediumMasters (JAMMY) for Fallout 4 Anniversary Edition
 
-**0.1.3, test version. It has not been run in the game yet.** For Fallout 4 **1.11.240** with F4SE **0.7.9** only. The OG
+**0.1.4, test version. It has not been run in the game yet.** For Fallout 4 **1.11.240** with F4SE **0.7.9** only. The OG
 version (1.10.163) is a different DLL: don't mix them up.
 
 It is meant to do what the OG version (beta 12) does: up to 256 medium plugins in slot FD, separate from light plugins, 65,535 new
@@ -31,6 +31,12 @@ If the plugin can't find its core code, it changes nothing and says so on screen
 
 ## Changes
 
+0.1.4 (Npc19's audit, pull request #6)
+
+- Fixed: a possible crash, or another plugin's fix being undone, if that plugin changed one of the optional places after this one had
+  found it at startup. Such a place is now left alone, and the log says which fix is left out.
+- Fixed: with 254 full plugins and no medium ones, the last full plugin was treated as medium in terrain, previs, precombines and doors.
+
 0.1.3 (what changed in OG beta 12)
 
 - Fixed: scripts that find a record of their own plugin by calculating with form IDs (`Game.GetForm(self.GetFormID() - ... + ...)`)
@@ -54,7 +60,7 @@ If the plugin can't find its core code, it changes nothing and says so on screen
 `sh build.sh test` (MinGW-w64). `tools/gen_signatures.py Fallout4.exe` makes `src/signatures.h`. In `build`:
 
 ```
-harness.exe <Fallout4.exe 1.11.240> MediumMasters_test.dll <output folder> [plain|coreclash|optclash] [base address]
+harness.exe <Fallout4.exe 1.11.240> MediumMasters_test.dll <output folder> [plain|coreclash|optclash|lateclash] [base address]
 ```
 
 It maps the game twice, patches one copy, runs the same game code in both and compares the results. The Steam exe can be used as it
