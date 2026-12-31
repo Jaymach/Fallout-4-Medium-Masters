@@ -2,7 +2,7 @@
 // build patch one copy, and runs the same pieces of game code in both with made-up plugins. For full and light plugins every
 // nonvolatile register, the stack and the registers the game uses next must come out the same; for medium ones the results
 // are checked. No game state is needed: the few functions the code calls are replaced in both copies.
-//   harness.exe <Fallout4.exe 1.11.240> <MediumMasters_test.dll> <output folder> [coreclash|optclash] [base address]
+//   harness.exe <Fallout4.exe 1.11.240> <MediumMasters_test.dll> <output folder> [coreclash|optclash|lateclash] [base address]
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
@@ -187,6 +187,10 @@ static uint8_t* Map(const std::vector<uint8_t>& file, uint64_t base) {
     return img;
 }
 
+// lateclash: what a plugin that loads after this one changes. A terrain call becomes a jump, the call that asks about a
+// previs reference goes elsewhere, a previs map call and the door key are other code
+static const struct { uint32_t at; uint8_t to; } kLate[] = {{0x4b6f44, 0xE9}, {0x509088, 0x11}, {0x50c5e6, 0x90}, {0x21b4388, 0xCC}};
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 4) { printf("usage: harness Fallout4.exe MediumMasters_test.dll out_dir [mode] [base]\n"); return 2; }
@@ -207,6 +211,10 @@ int main(int argc, char** argv) {
     GET(bool (*)(uintptr_t, const char*), MM_TestPatch) GET(uint32_t (*)(), MM_TestMediumCount) GET(int (*)(), MM_TestCheckIntact)
     GET(int (*)(), MM_TestWarnings) GET(void (*)(const char* const*, uint32_t), MM_TestSetSaveNames) GET(long (*)(), MM_TestVisSkipped)
     GET(long (*)(), MM_TestLandDynamic) GET(long (*)(), MM_TestRefDynamic) GET(void (*)(), MM_TestCheckFullSlots) GET(void (*)(bool), MM_TestSetLoading) GET(bool (*)(uint32_t, uint32_t*), MM_TestResolve)
+    GET(void (*)(void (*)()), MM_TestSetBeforeDeferred) GET(uint32_t* (*)(), MM_TestHaveMediums)
+    // Runs a check as if no medium plugin were loaded: FD form IDs are then the 254th full plugin's, and stay as they are
+    auto noMediums = [&](const std::function<void()>& check) { uint32_t* have = MM_TestHaveMediums(); Check("slot FD is the medium plugins'", *have, 1); *have = 0; check(); *have = 1; };
+    if (mode == "lateclash") MM_TestSetBeforeDeferred([] { for (const auto& l : kLate) g_new[l.at] = l.to; });
     bool ok = MM_TestPatch((uintptr_t)g_new, (std::string(argv[3]) + "\\patch.log").c_str());
     if (mode == "coreclash") {
         Check("a changed core site: patching refused", ok, 0);
@@ -214,6 +222,17 @@ int main(int argc, char** argv) {
         printf("%d passed, %d failed\n", g_pass, g_fail); return g_fail != 0;
     }
     Check("patched", ok, 1); if (!ok) return 1;
+    if (mode == "lateclash") {
+        auto same = [&](uint32_t at, size_t n) { return (uint64_t)(memcmp(&before[at], g_new + at, n) == 0); };
+        for (const auto& l : kLate) Check("late change: left as the other plugin made it", g_new[l.at], l.to);
+        Check("late change: terrain fix left out whole", same(0x3135b0, 14) && same(0x4b6ff4, 5) && same(0x4b6f45, 4), 1);
+        Check("late change: previs reference call left out", same(0x509087, 1) && same(0x509089, 3), 1);
+        Check("late change: previs map fix left out whole", same(0x4b8085, 0x24) && same(0xc2444a, 5) && same(0x50c5e7, 4), 1);
+        Check("late change: door key left out", same(0x21b4389, 5), 1);
+        Check("late change: the other optional fixes are in", !same(0x48bee2, 5) && !same(0x48522b, 5) && !same(0x4d54cb, 5) && !same(0x490a19, 5) && !same(0xc3f1cf, 5), 1);
+        Check("late change: patches intact", MM_TestCheckIntact(), 0);
+        printf("%d passed, %d failed\n", g_pass, g_fail); return g_fail != 0;
+    }
     if (mode == "optclash") {
         Check("changed optional sites: left alone", g_new[0x658ed4] == 0xCC && g_new[0x50c5e6] == 0x90 && g_new[0x2e8fef] == 0xCC && g_new[0x4b6f44] == 0x90, 1);
         Check("changed previs map site: the other 10 are left alone too", memcmp(&before[0x4b8085], g_new + 0x4b8085, 0x24) == 0 && memcmp(&before[0xc2444a], g_new + 0xc2444a, 5) == 0, 1);
@@ -418,6 +437,11 @@ int main(int argc, char** argv) {
             Regs r = {}; r.rbx = t.in; r.rdx = 1; RunNew(0x21b4388, {0x21b4394}, r); Check(std::string("door key:") + n, g_out.rbx, 0xFE000000 | (t.in & (med ? 0xFFFF : 0xFFFFFF)));
             r = {}; r.rcx = t.in; RunNew(0x48522b, {0x485231}, r); Check(std::string(".cdx cell ID keeps:") + n, g_out.rcx, t.in & (med ? 0xFFFF0000 : 0xFF000000));
         }
+        noMediums([&] {
+            Regs r = {}; r.rcx = 0xFD01F00D; RunNew(0x4d54cb, {0x4d54d1}, r); Check("previs name, 254 full plugins: FD01F00D", g_out.rcx, 0x01F00D);
+            r = {}; r.rbx = 0xFD01F00D; r.rdx = 1; RunNew(0x21b4388, {0x21b4394}, r); Check("door key, 254 full plugins: FD01F00D", g_out.rbx, 0xFE01F00D);
+            r = {}; r.rcx = 0xFD12F00D; RunNew(0x48522b, {0x485231}, r); Check(".cdx cell ID, 254 full plugins: FD12F00D", g_out.rcx, 0xFD000000);
+        });
         for (auto& t : ids) {
             uint32_t want = t.f == full ? 3 : t.f == light ? 0xFE : t.f == m1 ? 0xFD : 0x1FD;
             for (uint32_t at : {0x2e819bu, 0x2e81ddu}) {
@@ -449,6 +473,11 @@ int main(int argc, char** argv) {
             Check(std::string(n) + "map", g_mapId, med ? 0 : id); Check(std::string(n) + "callback by ID", g_cbId, med ? 0 : id);
             Check(std::string(n) + "dynamic object", (uint64_t)g_dynObj, med ? 0x4A : 0); Check(std::string(n) + "callback by object", (uint64_t)g_cbObj, med ? 0x7002 : 0);
         }
+        noMediums([&] {
+            uint8_t landForm[0x40] = {}; *(uint64_t*)(landForm + 0x30) = 0xCE11; Regs r = {}; r.rbx = 0xFD01F00D; r.rdx = 0x4A; r.rsi = (uint64_t)landForm; r.rbp = SP() + 0x1000;
+            g_mapId = g_cbId = 0; g_dynObj = nullptr; RunNew(0x4b8083, {0x4b80a8}, r); Check("land, 254 full plugins: FD01F00D goes in the map", g_mapId == 0xFD01F00D && g_cbId == 0xFD01F00D && !g_dynObj, 1);
+            g_mapId = 0; r = {}; r.rcx = 0xFD01F00D; r.rdx = 0x42; RunNew(0x50c5e6, {0x50c5eb}, r); Check("previs map, 254 full plugins: FD01F00D goes in", g_mapId, 0xFD01F00D);
+        });
         Check("land: one drawn as dynamic", MM_TestLandDynamic(), 1);
         // 13. terrain: the label check is loose for medium IDs only while the game looks for land
         g_labelImage = g_new; Fake(0x2f7b70, (void*)&LandSeek);
@@ -457,6 +486,7 @@ int main(int argc, char** argv) {
         Check("label check: FD010123 / 01000123 outside a land search: as the original", label(0xFD010123, 0x01000123), 0);
         for (uint32_t id : {0xFD010123u, 0x03000123u, 0xFE001123u}) { *(uint32_t*)(g_landForm + 0x14) = id; Regs r = {}; r.rcx = 1; r.rdx = 2; RunNew(0x4b6f44, {0x4b6f49}, r);
             char n[80]; snprintf(n, sizeof(n), "land search: label 01000123 for %08X", id); Check(n, g_labelResult, id >> 24 != 0xFE); }
+        noMediums([&] { *(uint32_t*)(g_landForm + 0x14) = 0xFD010123; Regs r = {}; r.rcx = 1; r.rdx = 2; RunNew(0x4b6f44, {0x4b6f49}, r); Check("land search, 254 full plugins: label 01000123 for FD010123", g_labelResult, 0); });
     }
     // 13b. A cell's own previs references (its XPRI list): previs never finds a medium one, so the game's
     // TESObjectREFR::RegisterWithPrecomputedVisibility (0x509040) has to make it a dynamic object. The whole function runs, in
@@ -481,6 +511,7 @@ int main(int argc, char** argv) {
         Check("previs refs: ... and still recorded as closed, once", g_reg.doorId == 0xFD01D00D && g_reg.doorCalls == 1, 1);
         reg(g_new, 0xFD01F00D, false, true); Check("previs refs: a loose medium reference: as before", g_dynObj == node && !g_mapId && !g_reg.doorCalls, 1);
         Check("previs refs: counted", MM_TestRefDynamic() - count, 2);
+        noMediums([&] { reg(g_new, 0xFD01D00D, true, true); }); Check("previs refs, 254 full plugins: FD01D00D is left to the map", !g_dynObj && g_reg.doorId == 0xFD01D00D, 1);
         for (uint32_t id : {0x0001F4DAu, 0x2A000801u, 0xFE012ABCu, 0xFF000ABCu})
             for (int k = 0; k < 4; k++) {
                 reg(g_old, id, k & 1, k & 2); auto a = g_reg; uint32_t m = g_mapId; void* dyn = g_dynObj; reg(g_new, id, k & 1, k & 2);
@@ -723,6 +754,8 @@ int main(int argc, char** argv) {
         RemoveDirectoryA(temp.c_str());
         setSaveNames(nullptr, 0);
         Regs r = {}; r.r13 = (uint64_t)dhNew; RunNew(0x2e8cc4, {0x2e8ccb}, r); Check("clear again: no mediums left", MM_TestMediumCount(), 0);
+        Check("clear again: slot FD stays theirs", *MM_TestHaveMediums(), 1);
+        r = {}; r.rsi = (uint64_t)dhNew; RunNew(0x2e8249, {0x2e8299}, r); Check("the next load without mediums: slot FD is a full plugin's", *MM_TestHaveMediums(), 0);
     }
     // 16. limits
     {
