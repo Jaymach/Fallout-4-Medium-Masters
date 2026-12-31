@@ -24,11 +24,13 @@
        armor, books, placed refs, quests, NPCs, perks, globals...), 1 = object mods and static collections, 2 = loose
        mods, effects, lists, outfits, 3 = the rest (keywords, sounds, recipes, statics, naming rules, material swaps,
        messages...). Rank-3 records that are already in range compete here too;
-    C. records that lost their slot take the lowest free ID from $800 up (then from 0001 up, if the plugin has a
-       master and header version 1.0: xEdit takes lower IDs for the base game's otherwise).
+    C. records that lost their slot take the lowest free ID from $800 up (then from 0001 up).
+  B and C use IDs below $800 only if the plugin has a master, and it and every loaded plugin that needs it have header
+  version 1.0: xEdit takes such IDs for the base game's otherwise.
+  An ID that a link still names although its record is missing is not given to another record (see KeepDeadLinks).
   Nothing changes until the plan is complete. Records moving to a free ID go first, so every slot is empty when its new
-  owner arrives. Every renumbering is written to Edit Scripts\MediumMasters.log (replaced on each run): a header line with
-  the date, plugin and counts, then one line per change.
+  owner arrives. Every renumbering is added to Edit Scripts\MediumMasters - <plugin>.log: a header line with the date,
+  plugin and counts, then one line per change. The newest run is at the end.
 
   Dialogue: voice files are named after the INFO's FormID, so a renumbered INFO would play silent. With
   BakeFilenameOverride on (the default), before any ID changes, every INFO that is new in the plugin gets a Filename
@@ -55,15 +57,15 @@ unit MediumMastersSetMediumFlag;
 
 const
 	BakeFilenameOverride = True;    // every new INFO without an IOVR gets one of its current ID before renumbering
-	LogName = 'MediumMasters.log';
+	KeepDeadLinks = True;           // look for links to missing records first; takes about a minute per 50,000 records
 	MediumFlag = $400;
 
 var
 	Plugin: IInterface;
-	PluginName: string;
+	PluginName, Dependents: string;
 	All, Reserved, KeepList, MoveList, Map, Changed: TStringList;
 	nKept, nSame, nMoved, nErr, nIOVR, nOwnIOVR, nSCOL, nCELL, nNPC, nPreCut, nPreCutLost: Integer;
-	MinID, MaxUsed: Cardinal;
+	MinID, MinOwnID, MaxUsed: Cardinal;    // MinOwnID: for records that have the ID already
 	IsBroken, SkipPlugins: Boolean;
 
 function Rank(sig: string): Integer;
@@ -186,9 +188,46 @@ begin
 		if IsOwnRecord(RecordByIndex(Plugin, i)) then Result := Result + 1;
 end;
 
+// Reserves the IDs of this plugin that links in e, a part of the record r, name although no such record exists. Another
+// record that got one of them would become the link's target. Top: the plugin's load order byte, 2 hex digits
+procedure ReserveDeadLinks(r, e: IInterface; Top: string);
+var
+	i: Integer;
+	el: IInterface;
+	s: string;
+	id: Cardinal;
+begin
+	for i := 0 to ElementCount(e) - 1 do begin
+		el := ElementByIndex(e, i);
+		if ElementCount(el) > 0 then begin ReserveDeadLinks(r, el, Top); Continue; end;
+		s := GetEditValue(el);                             // '[01000900] <Error: Could not be resolved>'
+		if Pos('] <Error: Could not be resolved', s) <> 10 then Continue;
+		if Copy(s, 2, 2) <> Top then Continue;
+		id := StrToInt('$' + Copy(s, 4, 6));
+		id := id and $FFFF;                                // the game uses only these digits of a medium plugin's ID
+		if id = 0 then Continue;
+		if IsReserved(id) then Continue;
+		Reserve(id);
+		AddMessage('Info: ' + Name(r) + ' has a link to ' + Copy(s, 4, 6) + ', which does not exist. No record gets the ID ' + IntToHex(id, 4));
+	end;
+end;
+
+procedure ReserveDeadLinksIn(f: IInterface; Top: string);
+var
+	i: Integer;
+	r: IInterface;
+begin
+	AddMessage('Info: looking for links to missing records in ' + GetFileName(f));
+	for i := 0 to RecordCount(f) - 1 do begin
+		r := RecordByIndex(f, i);
+		if Signature(r) <> 'TES4' then ReserveDeadLinks(r, r, Top);   // the header's lists are the Creation Kit's own
+	end;
+end;
+
 // Records that other loaded plugins inject into this plugin's ID range: their IDs are taken too. Returns how many of them
-// are above FFFF, where a medium plugin has no room for them. Also makes sure xEdit knows what references what: started
-// with Shift held it doesn't, and references would then be left behind (BuildRef does nothing if that is up to date).
+// are above FFFF, where a medium plugin has no room for them. Also notes the plugins that need this one,
+// and makes sure xEdit knows what references what: started with Shift held it doesn't, and references would then be left
+// behind (BuildRef does nothing if that is up to date).
 function CheckOtherPlugins: Integer;
 var
 	i, j: Integer;
@@ -201,6 +240,10 @@ begin
 		f := FileByIndex(i);
 		if Equals(f, Plugin) then Continue;
 		if not HasMaster(f, PluginName) then Continue;
+		if Dependents <> '' then Dependents := Dependents + ', ';
+		Dependents := Dependents + GetFileName(f);
+		// xEdit reads a link to an ID below $800 in such a plugin as one to the base game
+		if Copy(HeaderVersionText(f), 1, 1) = '0' then MinID := $800;
 		BuildRef(f);
 		for j := 0 to RecordCount(f) - 1 do begin
 			r := RecordByIndex(f, j);
@@ -248,6 +291,7 @@ begin
 	Map := TStringList.Create;
 	Changed := TStringList.Create;
 	IsBroken := False; SkipPlugins := False;
+	Dependents := '';
 	MinID := 1;
 	MaxUsed := 0;
 	nKept := 0; nSame := 0; nMoved := 0; nErr := 0; nIOVR := 0; nOwnIOVR := 0; nSCOL := 0; nCELL := 0; nNPC := 0; nPreCut := 0; nPreCutLost := 0;
@@ -426,6 +470,9 @@ function Finalize: Integer;
 var
 	i: Integer;
 	e, el: IInterface;
+	f: IInterface;
+	Top, LogName: string;
+	Log: TStringList;
 	fid, slot, cursor, cursorLow, flags: Cardinal;
 	nOwn, nBad: Integer;
 begin
@@ -439,6 +486,7 @@ begin
 		All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free;
 		Exit;
 	end;
+	MinOwnID := MinID;
 	nBad := CheckOtherPlugins;
 	if nBad > 0 then begin
 		AddMessage('Error: ' + IntToStr(nBad) + ' records of other plugins sit in the ID range of ' + PluginName + ' above FFFF, where a medium' +
@@ -447,6 +495,15 @@ begin
 		Exit;
 	end;
 	All.Sort;   // rank, then FormID
+	if KeepDeadLinks and (All.Count > 0) then begin
+		Top := IntToHex(GetLoadOrderFormID(ObjectToElement(All.Objects[0])) shr 24, 2);
+		ReserveDeadLinksIn(Plugin, Top);
+		for i := 0 to FileCount - 1 do begin
+			f := FileByIndex(i);
+			if Equals(f, Plugin) then Continue;
+			if HasMaster(f, PluginName) then ReserveDeadLinksIn(f, Top);
+		end;
+	end;
 
 	// A. in-range records a save can know keep their IDs
 	for i := 0 to All.Count - 1 do begin
@@ -463,7 +520,9 @@ begin
 		fid := FormID(e) and $FFFFFF;
 		if (fid >= 1) and (fid <= $FFFF) and (Rank(Signature(e)) < 3) then Continue;
 		slot := fid and $FFFF;
-		if (slot >= MinID) and not IsReserved(slot) then begin
+		// (a record stays below $800 if only another plugin's header is old: xEdit doesn't see that plugin's links to it, so they
+		// would be left behind)
+		if ((slot >= MinID) or ((fid = slot) and (slot >= MinOwnID))) and not IsReserved(slot) then begin
 			Reserve(slot);
 			KeepList.AddObject(Key4(slot), All.Objects[i]);
 		end else
@@ -478,8 +537,8 @@ begin
 			while (cursorLow < $800) and IsReserved(cursorLow) do Inc(cursorLow);
 			if cursorLow >= $800 then begin
 				AddMessage('Error: no free FormIDs left, the plugin has too many records for a medium master (65,535,' +
-					' or 63,488 if it has no master or its header version is below 1.0: set File Header > HEDR > Version to 1.0,' +
-					' save, restart xEdit and run this again)');
+					' or 63,488 if it has no master or if the header version of it or of a loaded plugin that needs it is below 1.0:' +
+					' set File Header > HEDR > Version to 1.0, save, restart xEdit and run this again)');
 				IsBroken := True; Inc(nErr); Break;
 			end;
 			slot := cursorLow; Inc(cursorLow);
@@ -521,13 +580,21 @@ begin
 		IntToStr(nSame) + ' already in range, ' + IntToStr(nMoved) + ' moved, ' + IntToStr(nIOVR) + ' filename overrides set, ' +
 		IntToStr(nOwnIOVR) + ' left as they were, ' +
 		IntToStr(nErr) + ' errors');
+	if not IsBroken and (Map.Count > 1) then Map.Insert(1, '; (does not count if xEdit was closed without saving after this)');
+	if IsBroken then Map.Insert(1, '; NOT CONVERTED: close xEdit without saving. These changes do not count');
+	// added to the lists of earlier runs, which are the only record of the IDs before them
+	LogName := 'MediumMasters - ' + PluginName + '.log';
+	Log := TStringList.Create;
 	try
-		Map.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
-		AddMessage('Info: every renumbering is listed in Edit Scripts\' + LogName);
+		if FileExists(ProgramPath + 'Edit Scripts\' + LogName) then Log.LoadFromFile(ProgramPath + 'Edit Scripts\' + LogName);
+		Log.AddStrings(Map);
+		Log.SaveToFile(ProgramPath + 'Edit Scripts\' + LogName);
+		AddMessage('Info: every renumbering is listed in Edit Scripts\' + LogName + ', the newest at the end');
 	except
 		AddMessage('Warning: could not write Edit Scripts\' + LogName + ', the changes follow here instead:');
 		AddMessage(Map.Text);
 	end;
+	Log.Free;
 	AddMessage('Info: ' + IntToStr(nKept) + ' kept their lower 4 digits, ' + IntToStr(nSame) + ' already in range, ' +
 		IntToStr(nMoved) + ' moved to a free ID, ' + IntToStr(nIOVR) + ' filename overrides set, ' + IntToStr(nOwnIOVR) +
 		' left as they were, ' + IntToStr(nErr) +
@@ -547,7 +614,8 @@ begin
 			' the .cdx file has it inside). The log lists the cells.');
 	if nNPC > 0 then
 		AddMessage('Warning: ' + IntToStr(nNPC) + ' NPCs (NPC_) got a new FormID. Their FaceGen files, if they have any, are named by it' +
-			' (FaceGenData\...\' + PluginName + '\00<FormID>): rename them as listed in the log, or export them again in the Creation Kit.');
+			' (meshes in FaceGenData\FaceGeom\' + PluginName + '\ and textures in FaceCustomization\' + PluginName + '\): rename both' +
+			' as listed in the log, or export them again in the Creation Kit.');
 
 	if IsBroken then
 		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')
@@ -571,6 +639,13 @@ begin
 			AddMessage('Success: ' + PluginName + ' is a medium master: record flags ' + IntToHex(flags, 8) +
 				' (0x400 is the medium flag; FO4Edit does not display it), header version ' + HeaderVersionText(Plugin) +
 				', Next Object ID ' + IntToHex(MaxUsed + 1, 6) + '. Save it and the plugins whose references changed.');
+		if nKept + nMoved > 0 then begin
+			if Dependents = '' then Dependents := 'none';
+			AddMessage('Warning: of the plugins that need ' + PluginName + ', only those loaded now were updated: ' + Dependents + '.' +
+				' Any other still uses the old FormIDs, which can crash the game. If one is missing here, close xEdit without saving,' +
+				' load it too and run this again. Saves made before, and scripts and settings that name a record by its ID, keep the' +
+				' old FormIDs as well.');
+		end;
 	end;
 	All.Free; Reserved.Free; KeepList.Free; MoveList.Free; Map.Free; Changed.Free;
 end;

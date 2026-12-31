@@ -32,7 +32,9 @@ and apply the script. It:
    of records injected at 0001-FFFF are left alone. Plugins with new worldspaces are fine
 2. plans every ID before changing anything: records at 0001-FFFF that a save can know keep their IDs; everyone else
    tries to keep its lower 4 hex digits, by priority (things saves store by ID first, then object mods and static
-   collections, loose mods and effects, then the rest); records that lose out take the lowest free ID from 0800 up
+   collections, loose mods and effects, then the rest); records that lose out take the lowest free ID from 0800 up. An
+   ID that a link names although its record is missing is given to nothing; looking for those links takes about a minute per
+   50,000 records (`KeepDeadLinks` at the top of the script turns it off)
 3. gives every new INFO an IOVR (Override FileName) of `00` plus its current ID, in the plugin and in its overrides, so
    voice files keep their names. An INFO that already has an IOVR keeps it
 4. moves records to free IDs first, then gives the keepers their slots, updating overrides and references in all loaded
@@ -41,14 +43,17 @@ and apply the script. It:
    missing
 6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
    because FO4Edit doesn't display that flag
-7. logs every renumbered record to `Edit Scripts\MediumMasters.log` (replaced on each run)
+7. adds every renumbered record to `Edit Scripts\MediumMasters - <plugin>.log` (the newest run is at the end)
 
-Save the plugin and the plugins whose references changed. Check the log for NPCs (FaceGen files are named by FormID),
+Save the plugin and the plugins whose references changed. Only plugins that were loaded are updated: any other plugin that needs
+the converted one still uses its old FormIDs, which can crash the game. The script names the ones it updated.
+
+Check the log for NPCs (FaceGen meshes and `FaceCustomization` textures are named by FormID),
 cells (precombined meshes and previs files are named by the cell's FormID, and the `.cdx` file has it inside: build them again
 for renumbered cells; the script says how many there are), static collections (`Meshes\SCOL\<plugin>\CM<FormID>.NIF`), and
 anything a script or DLL config names by its ID. Renumbered forms are new forms to an existing save.
 
-Navmeshes list the placed objects that cut them (`MNAM`). FO4Edit's Simple Records option (on by default) hides that list's
+Navmeshes list the placed objects that cut them (`MNAM`). From FO4Edit 4.1.5k on, its Simple Records option (on by default) hides that list's
 FormIDs, so the script changes them itself. Versions of the script up to beta 11 left them as they were: a plugin converted with one of
 those may have links above FFFF in its navmeshes, which MediumMasters logs as "above the medium limit". Convert it again from
 the original file to put them right.

@@ -115,6 +115,8 @@ begin
   Check('no broken references anywhere', NoBrokenRefs);
   Check('Next Object ID is one above the highest', p.NextID = $F00E);
 
+  Check('converted: the plugins that were updated are named', HasMessage('were updated: Patch.esp, Other.esp.'));
+
   // ---- 2. Again on the converted plugin, with the flag dropped by the CK
   p.Flags := 1;
   before := Snapshot(p); before2 := Snapshot(d) + Snapshot(d2);
@@ -204,6 +206,16 @@ begin
   NewRec(d, 'COBJ', $02000800, 'lockedRecipe', [$01010801]).Locked := True;
   RunScript(p);
   Check('reference that can''t be changed: error, not flagged', HasMessage('Close xEdit without saving') and (p.Flags and $400 = 0));
+
+  // ---- 6b. A plugin that needs this one has an old header: no IDs below 0800, xEdit would read its links wrongly
+  Base(1.0, ['Fallout4.esm']);
+  weap := NewRec(p, 'WEAP', $01010123, 'a', []);
+  kywd := NewRec(p, 'KYWD', $01000124, 'b', []);
+  d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.95);
+  ref := NewRec(d, 'COBJ', $02000800, 'recipe', [$01010123]);
+  RunScript(p);
+  Check('dependent with an old header: a record at 0124 stays there', kywd.ID = $01000124);
+  Check('dependent with an old header: 010123 gets 0800, not 0123', (weap.ID = $01000800) and (ref.Refs[0] = $01000800));
 
   // ---- 7. The objects that cut a navmesh (MNAM), which xEdit shows as bytes: 010801 keeps 0801, 020801 moves
   Base(1.0, ['Fallout4.esm']);
