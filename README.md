@@ -42,9 +42,9 @@ and apply the script. It:
    would cut it to four digits), they are set to an ID that no record has
 5. reads the plugin again and stops, without setting the flag, if any of its own records is still outside 0001-FFFF or is
    missing
-6. sets the header version to 1.0, Next Object ID, and the medium flag (TES4 0x400), and prints the raw flags value,
-   because FO4Edit doesn't display that flag. Loaded plugins that have this one as a master get header
-   version 1.0 too, if theirs is older (0.95)
+6. sets Next Object ID and the medium flag (TES4 0x400), and prints the raw flags value, because FO4Edit doesn't display that
+   flag. Header version 0.95 becomes 1.0, in this plugin and in the loaded plugins that have it as a master; any other
+   version is left as it is
 7. logs every renumbered record to `Edit Scripts\MediumMasters - <plugin>.log`, one file for each plugin. A later run that
    changes IDs is added to it; a run that changes none leaves it alone
 

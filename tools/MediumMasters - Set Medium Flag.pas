@@ -43,8 +43,8 @@
   Then the plugin is read again: if any record of its own is still outside 0001-FFFF, or one is missing, it is not
   flagged.
 
-  The plugin always gets header version 1.0, and so do the loaded plugins that have it as a master: one with an older
-  version (0.95) can't point to IDs below 0800, because xEdit takes those for the base game's.
+  Header version 0.95 becomes 1.0, in the plugin and in the loaded plugins that have it as a master: one below 1.0 can't
+  point to IDs below 0800, because xEdit takes those for the base game's. Any other version is left as it is.
 
   Last: Next Object ID is set to one above the highest object ID in use (MediumMasters
   loads a medium-flagged plugin as a full one when that value is above 010000, so a plugin flagged by accident can't
@@ -364,8 +364,14 @@ begin
 	end;
 end;
 
-// Header version 1.0 for the plugins that have this one as a master. With an older one they can't point to IDs below 0800:
-// xEdit reads those as the base game's
+// Only 0.95 is raised to 1.0, any other header version stays. (Some systems show a comma)
+function IsVersion095(f: IInterface): Boolean;
+begin
+	Result := Copy(StringReplace(HeaderVersionText(f), ',', '.', [rfReplaceAll]), 1, 6) = '0.9500';
+end;
+
+// Header version 1.0 instead of 0.95 for the plugins that have this one as a master. Below 1.0 they can't point to IDs below
+// 0800: xEdit reads those as the base game's
 procedure RaiseHeaderVersions;
 var
 	i: Integer;
@@ -375,10 +381,10 @@ begin
 		f := FileByIndex(i);
 		if Equals(f, Plugin) or not HasMaster(f, PluginName) then Continue;
 		if Copy(HeaderVersionText(f), 1, 1) <> '0' then Continue;
-		if IsEditable(f) then SetNativeValue(HeaderVersionElement(f), 1.0);
+		if IsVersion095(f) and IsEditable(f) then SetNativeValue(HeaderVersionElement(f), 1.0);
 		if Copy(HeaderVersionText(f), 1, 1) = '0' then
-			AddMessage('Warning: set File Header > HEDR > Version of ' + GetFileName(f) + ' to 1.0 by hand. Without it, FO4Edit shows' +
-				' any links it has to records of ' + PluginName + ' below 0800 as broken')
+			AddMessage('Warning: the header version of ' + GetFileName(f) + ' is still ' + HeaderVersionText(f) + '. Below 1.0, FO4Edit' +
+				' does not see any links it has to records of ' + PluginName + ' below 0800')
 		else
 			AddMessage('Info: header version of ' + GetFileName(f) + ' set to 1.0. Save it too');
 	end;
@@ -755,9 +761,7 @@ begin
 	if IsBroken then
 		AddMessage('Error: not everything was converted, so the plugin is not ready to be medium. Close xEdit without saving.')
 	else begin
-		// header version 1.0
-		el := HeaderVersionElement(Plugin);
-		SetNativeValue(el, 1.0);
+		if IsVersion095(Plugin) then SetNativeValue(HeaderVersionElement(Plugin), 1.0);
 		// Next Object ID: one above the highest object ID in use
 		if MaxUsed < $7FF then MaxUsed := $7FF;
 		el := NextObjectIDElement(Plugin);
