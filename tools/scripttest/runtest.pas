@@ -269,6 +269,16 @@ begin
   d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.95);
   RunScript(p);
   Check('nothing below 0800: the patch gets 1.0 all the same', d.Version = 1.0);
+  Base(0.95, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []);
+  RunScript(p);
+  Check('header version 0.95 becomes 1.0', (p.Version = 1.0) and HasMessage('Success'));
+  Base(0.94, ['Fallout4.esm']);
+  NewRec(p, 'WEAP', $01010801, 'a', []);
+  d := NewFile('Old.esp', ['Fallout4.esm', 'Test Mod.esp'], 0.94); d2 := NewFile('New.esp', ['Fallout4.esm', 'Test Mod.esp'], 1.5);
+  RunScript(p);
+  Check('other header versions stay', (Abs(p.Version - 0.94) < 0.001) and (Abs(d.Version - 0.94) < 0.001) and (d2.Version = 1.5) and HasMessage('Success'));
+  Check('... with a warning for a patch below 1.0 only', HasMessage('header version of Old.esp is still 0.94') and not HasMessage('version of New.esp'));
 
   // ---- 10. Links to records that don't exist
   Base(1.0, ['Fallout4.esm']);
